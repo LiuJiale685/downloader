@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "db_name": "index.sqlite",
+  "media_db_name": "media.sqlite",
+  "media_dir_name": "media",
+  "kinds": [
+    "photo",
+    "video",
+    "animation",
+    "sticker",
+    "voice",
+    "audio",
+    "document",
+    "text"
+  ],
+  "thumb_suffix": ".thumb",
+  "thumbs_dir_name": ".thumbs",
+  "max_plain_tag_len": 20,
+  "sanitize": [
+    {
+      "in": "a/b\\c:d*e?.mp4",
+      "out": "c_d_e_.mp4"
+    },
+    {
+      "in": "  ..name..  ",
+      "out": "name"
+    },
+    {
+      "in": "",
+      "out": "unnamed"
+    },
+    {
+      "in": "CON.jpg",
+      "out": "_CON.jpg"
+    },
+    {
+      "in": "nul.mp4",
+      "out": "_nul.mp4"
+    },
+    {
+      "in": "COM1.txt",
+      "out": "_COM1.txt"
+    }
+  ],
+  "rel_path": [
+    {
+      "date": "2026-12-05T10:00:00+00:00",
+      "name": "1_video.mp4",
+      "out": "media/2026/12/1_video.mp4"
+    },
+    {
+      "date": null,
+      "name": "x.jpg",
+      "out": "media/unknown/x.jpg"
+    },
+    {
+      "date": "bad-date",
+      "name": "y.jpg",
+      "out": "media/unknown/y.jpg"
+    }
+  ],
+  "extract_tags": [
+    {
+      "in": "#工作 #素材",
+      "out": [
+        "工作",
+        "素材"
+      ]
+    },
+    {
+      "in": "＃全角 标签",
+      "out": [
+        "全角"
+      ]
+    },
+    {
+      "in": "  旅行照片 ",
+      "out": [
+        "旅行照片"
+      ]
+    },
+    {
+      "in": "https://example.com/a",
+      "out": []
+    },
+    {
+      "in": "",
+      "out": []
+    },
+    {
+      "in": "第一行\n第二行",
+      "out": []
+    }
+  ],
+  "thumb_name": {
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "out": "LIB/.thumbs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.thumb"
+  },
+  "a_files_columns": [
+    "path",
+    "sha256",
+    "name",
+    "size",
+    "duration",
+    "mime",
+    "kind",
+    "msg_id",
+    "grouped_id",
+    "caption",
+    "date",
+    "mtime",
+    "indexed_at",
+    "width",
+    "height",
+    "forward_from",
+    "forward_from_id",
+    "forward_date",
+    "performer",
+    "title",
+    "remote_unique_id"
+  ]
+}

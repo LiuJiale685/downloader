@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>采集 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/download.html"><span class="ic">⬇</span><span class="lbl">下载管理</span></a>
+    <a href="/cleanup.html"><span class="ic">✕</span><span class="lbl">清理收藏</span></a>
+    <a href="/watch.html" class="on"><span class="ic">◉</span><span class="lbl">采集</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p">进度 <b id="livePct">0</b>% · 下载 <b id="liveDl">0</b> / 共 <b id="liveTotal">0</b></div>
+    <div class="p" id="liveRetry" style="display:none"></div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>采集</h2>
+    <div class="right">
+      <span class="muted" id="nowText" style="font-size:12px"></span>
+      <button class="ghost" id="btnRefresh">刷新</button>
+    </div>
+  </div>
+
+  <div style="padding:20px 22px 70px">
+
+    <!-- 当前采集状态 -->
+    <section class="card">
+      <div class="stats" id="stateRow"><span>加载中…</span></div>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        监听器随 Web 服务同进程运行，台账写在 <code>downloads/watch.sqlite</code>。<br>
+        dry-run 模式只判定不转发；「拦截」指命中目标群但被发送者/类型/文件闸门挡下的消息。</p>
+    </section>
+
+    <!-- 目标群与管理员 -->
+    <section class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <b style="font-size:13px">目标群与管理员</b>
+        <span class="pill" id="cfgListen">—</span>
+        <span class="muted" style="font-size:12px;margin-left:auto" id="cfgTargetName"></span>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1 1 340px">
+          <label for="watchTarget">群组（chat_id / @用户名 / t.me 链接）</label>
+          <input id="watchTarget" autocomplete="off" spellcheck="false"
+                 placeholder="如 -1003858027234、@my_group、https://t.me/my_group">
+        </div>
+        <div class="field" style="flex:1 1 340px">
+          <label for="watchSenders">管理员（user_id 或 @用户名，逗号分隔）</label>
+          <input id="watchSenders" autocomplete="off" spellcheck="false"
+                 placeholder="如 5755908675">
+        </div>
+        <div class="field">
+          <label>采集模式</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="watchDryRun" style="width:auto"> dry-run（只判定不转发）
+          </label>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="ghost" id="btnWatchSearch">搜索群组</button>
+        <button class="ghost" id="btnWatchTest">检测接入</button>
+        <button class="primary" id="btnWatchSave">保存并应用</button>
+        <button class="ghost" id="btnWatchRestart">重启监听</button>
+        <span class="muted" style="font-size:12px" id="watchHint">
+          检测会读取群信息、拉取群内最新一条消息、并核对管理员权限；保存前一定会先检测。</span>
+      </div>
+      <div id="watchChatList" style="margin-top:10px"></div>
+      <div id="watchResult" style="margin-top:14px"></div>
+    </section>
+
+    <!-- 当前窗口 -->
+    <section class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+        <b style="font-size:13px">当前窗口</b>
+        <span class="pill" id="curWinLabel">—</span>
+        <span class="muted" style="font-size:12px;margin-left:auto" id="curWinRange"></span>
+      </div>
+      <div class="stats" id="curWinRow"><span class="muted">暂无窗口数据</span></div>
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+          <b style="font-size:13px">今日汇总</b>
+        </div>
+        <div class="stats" id="todayRow"><span class="muted">暂无今日数据</span></div>
+      </div>
+    </section>
+
+    <!-- 日趋势 -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">
+        <b style="font-size:13px">每日采集汇总</b>
+        <span class="muted" style="font-size:12px;margin-left:auto">点击某天可筛选下方明细</span>
+      </div>
+      <div style="max-height:32vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:130px">日期</th>
+            <th style="width:90px">命中</th>
+            <th style="width:110px">体积</th>
+            <th style="width:90px">失败</th>
+            <th style="width:90px">撤回未转</th>
+            <th style="width:90px">拦截</th>
+            <th></th>
+          </tr></thead>
+          <tbody id="dayRows"><tr><td colspan="7" class="empty">暂无记录</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 明细 -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">采集明细</b>
+        <span class="pill" id="hitCount">0 条</span>
+        <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+          <span class="muted" style="font-size:12px">日期</span>
+          <input type="date" id="filterDate" style="background:var(--panel-2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:12px">
+          <button class="ghost" id="btnClearDate" style="font-size:12px">全部</button>
+        </div>
+      </div>
+      <div style="max-height:46vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:150px">时间</th>
+            <th style="width:150px">发送者</th>
+            <th style="width:90px">类型</th>
+            <th style="width:110px">大小</th>
+            <th style="width:120px">相册</th>
+            <th style="width:150px">状态</th>
+            <th>说明</th>
+          </tr></thead>
+          <tbody id="hitRows"><tr><td colspan="7" class="empty">暂无记录</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 对账 -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">
+        <b style="font-size:13px">窗口对账</b>
+        <span class="muted" style="font-size:12px;margin-left:auto">每个发送窗口结束后 +N 分钟校验，零命中会告警</span>
+      </div>
+      <div style="max-height:28vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:260px">窗口</th>
+            <th style="width:180px">对账时间</th>
+            <th>结果</th>
+          </tr></thead>
+          <tbody id="recRows"><tr><td colspan="3" class="empty">暂无对账记录</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app-common.js"></script>
+<script src="/app.js"></script>
+<script src="/watch.js"></script>
+</body>
+</html>

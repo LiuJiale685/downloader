@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>下载管理 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/download.html" class="on"><span class="ic">⬇</span><span class="lbl">下载管理</span></a>
+    <a href="/cleanup.html"><span class="ic">✕</span><span class="lbl">清理收藏</span></a>
+    <a href="/watch.html"><span class="ic">◉</span><span class="lbl">采集</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p">进度 <b id="livePct">0</b>% · 下载 <b id="liveDl">0</b> / 共 <b id="liveTotal">0</b></div>
+    <div class="p" id="liveRetry" style="display:none"></div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>下载管理</h2>
+    <div class="right">
+      <span class="pill" id="statePill">空闲</span>
+    </div>
+  </div>
+  <div style="padding:20px 22px 70px">
+    <section class="card">
+      <div class="stats" style="justify-content:space-between;align-items:center">
+        <b>任务记录</b>
+        <span class="muted" id="tasksHint" style="font-size:11.5px">
+          程序退出后任务仍会保留，可在这里选择「继续」</span>
+      </div>
+      <div id="taskList" style="margin-top:6px">
+        <div class="muted" style="font-size:12px;padding:6px 0">加载中...</div>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row">
+        <div class="field"><label for="since">开始日期</label><input type="date" id="since"></div>
+        <div class="field"><label for="until">结束日期</label><input type="date" id="until"></div>
+        <div class="field"><label>日期范围</label>
+          <button class="ghost" id="btnClearDates" type="button" style="padding:7px 12px"
+            title="开始与结束日期都留空时，处理全部收藏">清空（不限）</button></div>
+        <div class="field"><label for="maxSize">单文件上限（MB）</label>
+          <input type="number" id="maxSize" min="0" step="1" placeholder="不限"></div>
+        <div class="field"><label for="limit">最多处理条数</label>
+          <input type="number" id="limit" min="1" step="1" placeholder="不限"></div>
+        <div class="field" style="flex:1 1 260px"><label for="libSelect">下载目录（媒体库）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="libSelect" style="flex:1"></select>
+          </div>
+          <div id="libPath" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+        </div>
+        <div class="field" style="flex:1 1 280px"><label for="proxyInput">代理（可热切换）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="proxyInput" style="flex:1" autocomplete="off"
+              placeholder="留空=自动探测；也可填 mtproto://… 或 t.me/proxy 链接">
+            <button class="ghost" id="btnProxy" type="button" style="padding:7px 12px"
+              title="先检活再切换；不用重启服务，在传文件会自动用新出口重试">应用</button>
+          </div>
+          <div id="proxyNow" class="muted" style="font-size:11.5px;margin-top:4px">当前：—</div>
+        </div>
+        <div class="field"><label for="concurrency">并行下载数</label>
+          <input type="number" id="concurrency" min="1" max="16" step="1" value="4"
+            title="同时下载的文件数，默认 4，范围 1~16；下载过程中修改会立即生效，过高可能触发 Telegram 限流"></div>
+        <div class="field"><label for="stallTimeout">停滞判定（秒）</label>
+          <input type="number" id="stallTimeout" min="10" max="3600" step="10" value="300"
+            title="连续这么久没有任何下载进度就判定停滞并重试；随任务保存，运行中修改立即生效并写回任务快照"></div>
+        <div class="field"><label for="maxAttempts">单文件尝试次数</label>
+          <input type="number" id="maxAttempts" min="1" max="10" step="1" value="3"
+            title="单个文件首轮最多尝试几次，限流等待不计入；随任务保存，运行中修改立即生效并写回任务快照"></div>
+        <div class="field"><label for="failAction">失败处理</label>
+          <select id="failAction"
+            title="达到停滞判定且尝试次数耗尽后：加入黑名单=本次任务不再下载；重试=进入失败重试队列。随任务保存">
+            <option value="blacklist" selected>加入黑名单</option>
+            <option value="retry">重试</option>
+          </select></div>
+        <div class="field"><label>类型</label><div class="chips" id="kindChips"></div></div>
+        <div class="field"><label>&nbsp;</label>
+          <label style="display:flex;gap:7px;align-items:center;color:var(--muted)">
+            <input type="checkbox" id="overwrite" style="width:auto"> 覆盖已有文件</label></div>
+        <div class="field" style="margin-left:auto"><label>&nbsp;</label>
+          <div style="display:flex;gap:10px">
+            <button class="primary" id="btnStart">开始下载</button>
+            <button class="ghost" id="btnIncremental"
+              title="从新到旧扫描，追平上次已入库的最大消息即停，只下载新内容（适合采集转发后定期入库）">增量下载</button>
+            <button class="ghost" id="btnPause" disabled
+              title="暂停后可随时继续；在途文件会停下并保留断点">暂停下载</button>
+            <button class="ghost" id="btnBlacklistAll" disabled
+              title="把当前所有失败文件加入黑名单；任何时候可用，任务运行中也会立即中止并跳过">失败转黑名单</button>
+            <button class="ghost" id="btnUnblacklistAll" disabled
+              title="把当前所有黑名单文件移出并重新下载；任务运行中立即入队，已结束则重开这些文件">黑名单转重试</button>
+            <button class="danger" id="btnStop" disabled
+              title="结束本次下载会停止在途文件并保留断点，随后显示失败清单">结束本次下载</button>
+          </div></div>
+      </div>
+    </section>
+    <section class="card">
+      <div class="stats" id="counterRow"></div>
+      <div class="stats" id="estimateRow" style="margin-top:9px;display:none"></div>
+      <div class="bar" style="margin-top:12px"><i id="progressBar"></i></div>
+      <div class="stats" id="retryRow" style="margin-top:9px;display:none"></div>
+      <div class="stats" style="margin-top:9px;align-items:center">
+        <span id="messageLine">日期可留空表示全部收藏，点击「开始下载」</span>
+      </div>
+    </section>
+    <section class="card" style="padding:0;overflow:hidden">
+      <div class="table-tools">
+        <span class="muted" id="colHint" style="font-size:11.5px"></span>
+        <div style="margin-left:auto">
+          <button class="ghost" id="colBtn" type="button" style="padding:5px 11px"
+            title="勾选要显示的列；设置会记住，下次打开仍生效">
+            <span id="colBtnLabel">列</span><span class="caret">▾</span></button>
+        </div>
+      </div>
+      <div style="max-height:60vh;overflow:auto">
+        <table class="files" id="fileTable">
+          <thead><tr>
+            <th class="c-idx" style="width:52px">#</th>
+            <th class="c-name">文件</th>
+            <th class="c-kind" style="width:78px">类型</th>
+            <th class="c-size" style="width:96px">大小</th>
+            <th class="c-tags">标签</th>
+            <th class="c-status" style="width:170px">
+              <button class="th-filter" id="statusFilterBtn" type="button"
+                title="点选要显示的状态，可多选；不选表示显示全部">
+                <span id="statusFilterLabel">状态 · 下载中</span><span class="caret">▾</span>
+              </button></th>
+            <th style="width:132px"></th>
+          </tr></thead>
+          <tbody id="fileRows"><tr><td colspan="7" class="empty">暂无任务</td></tr></tbody>
+        </table>
+      </div>
+      <div class="pager" id="pager" style="margin-top:0;padding:4px 0 10px"></div>
+    </section>
+  </div>
+</main>
+
+<dialog class="modal" id="failModal">
+  <div class="head">
+    <h3 id="failTitle">本次下载结束</h3>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="failClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="stats" id="failSummary"></div>
+    <p class="muted" id="failHint" style="font-size:12px;margin:10px 0 0"></p>
+    <div style="max-height:46vh;overflow:auto;margin-top:12px">
+      <table class="files">
+        <thead><tr>
+          <th style="width:52px">#</th><th>文件</th><th style="width:66px">类型</th>
+          <th style="width:88px">大小</th><th style="width:86px">已下载</th>
+          <th style="width:72px">尝试</th><th>原因</th>
+        </tr></thead>
+        <tbody id="failRows"></tbody>
+      </table>
+    </div>
+    <div style="margin-top:14px;display:flex;gap:10px;justify-content:flex-end">
+      <button class="primary" id="failClose2">关闭</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="taskModal">
+  <div class="head">
+    <h3 id="taskTitle">任务详情</h3>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="taskClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="stats" id="taskSummary"></div>
+    <div class="muted" id="taskMeta" style="font-size:12px;margin-top:10px"></div>
+    <p class="muted" id="taskMessage" style="font-size:12px;margin:10px 0 0;word-break:break-all"></p>
+    <div id="taskBlacklistWrap" style="margin-top:14px;display:none">
+      <b style="font-size:12.5px">黑名单明细</b>
+      <span class="muted" id="taskBlacklistHint" style="font-size:11.5px;margin-left:8px"></span>
+      <div id="taskBlacklist" class="muted"
+        style="font-size:11.5px;margin-top:6px;max-height:26vh;overflow:auto;word-break:break-all"></div>
+    </div>
+    <div style="margin-top:14px;display:flex;gap:10px;justify-content:flex-end">
+      <button class="primary" id="taskClose2">关闭</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app-common.js"></script>
+<script src="/app.js"></script>
+<script src="/download.js"></script>
+</body>
+</html>

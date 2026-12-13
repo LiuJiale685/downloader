@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>清理收藏 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/download.html"><span class="ic">⬇</span><span class="lbl">下载管理</span></a>
+    <a href="/cleanup.html" class="on"><span class="ic">✕</span><span class="lbl">清理收藏</span></a>
+    <a href="/watch.html"><span class="ic">◉</span><span class="lbl">采集</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p">进度 <b id="livePct">0</b>% · 下载 <b id="liveDl">0</b> / 共 <b id="liveTotal">0</b></div>
+    <div class="p" id="liveRetry" style="display:none"></div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>清理收藏</h2>
+    <div class="right">
+      <label class="muted" style="font-size:12px">媒体库</label>
+      <select id="libSelect" style="min-width:160px"></select>
+    </div>
+  </div>
+  <div style="padding:20px 22px 70px">
+    <section class="card">
+      <div class="row">
+        <div class="field"><label for="since">开始日期</label><input type="date" id="since"></div>
+        <div class="field"><label for="until">截止日期</label><input type="date" id="until"></div>
+        <div class="field"><label>类型</label><div class="chips" id="kindChips"></div></div>
+        <div class="field" style="margin-left:auto"><label>&nbsp;</label>
+          <button class="primary" id="btnPreview">刷新可删清单</button></div>
+      </div>
+      <label class="muted" style="display:flex;gap:8px;align-items:center;font-size:12px;margin-top:12px;cursor:pointer">
+        <input type="checkbox" id="includeForwarded" style="width:auto">
+        包含自动转发的资源（采集转进收藏的每日唯一副本，删除后永久丢失，默认保护）
+      </label>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        只列出「已完成下载、本地文件存在且大小与索引一致」的媒体消息；本地不完整的文件不会被删除。<br>
+        删除会作用到 Telegram「收藏」本身，<b>收藏里没有回收站，删掉不可恢复</b>；本地已下载的文件不受影响。</p>
+    </section>
+
+    <section class="card">
+      <div class="stats" id="sumRow"></div>
+      <div class="bar" style="margin-top:12px"><i id="progressBar"></i></div>
+      <div class="stats" style="margin-top:9px"><span id="messageLine">点「刷新可删清单」开始</span></div>
+    </section>
+
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="max-height:58vh;overflow:auto">
+        <table class="files">
+          <thead><tr>
+            <th style="width:46px"><input type="checkbox" id="checkAll" style="width:auto"></th>
+            <th style="width:78px">消息</th><th>文件</th><th style="width:70px">类型</th>
+            <th style="width:96px">大小</th><th style="width:140px">时间</th><th>标签</th>
+          </tr></thead>
+          <tbody id="rows"><tr><td colspan="7" class="empty">尚未加载</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
+      <button class="ghost" id="btnStopDelete" disabled>停止删除</button>
+      <button class="danger" id="btnDelete" disabled>删除选中</button>
+      <button class="danger" id="btnDeleteAll" disabled>删除全部可删</button>
+    </div>
+  </div>
+</main>
+
+<dialog class="modal" id="confirmModal">
+  <div class="head">
+    <h3>确认永久删除</h3>
+    <button class="ghost" style="margin-left:auto;padding:5px 12px" id="confirmClose">关闭</button>
+  </div>
+  <div class="body">
+    <div class="stats" id="confirmSummary"></div>
+    <p class="muted" style="font-size:12.5px;line-height:1.75;margin:12px 0 0">
+      这些消息会从 Telegram「收藏」中<b>永久删除</b>，没有回收站，任何设备上都无法恢复；<br>
+      本地已下载的文件不会被删除，浏览页会显示「云端已删」。</p>
+    <div class="field" style="margin-top:14px"><label for="confirmInput">输入「删除」两个字以确认</label>
+      <input id="confirmInput" placeholder="删除" autocomplete="off"></div>
+    <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end">
+      <button class="ghost" id="confirmCancel">取消</button>
+      <button class="danger" id="confirmGo" disabled>永久删除</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app-common.js"></script>
+<script src="/app.js"></script>
+<script src="/cleanup.js"></script>
+</body>
+</html>
