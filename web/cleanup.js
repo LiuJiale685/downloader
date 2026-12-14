@@ -87,12 +87,11 @@ async function loadCandidates(){
   cl.state.totalSize = d.size || 0;
   cl.selected.clear();
   renderRows();
-  const skipped = d.skipped ? `，${d.skipped} 条因本地文件缺失/大小不符被排除` : "";
   const protectedMsg = d.protected && !cl.state.includeForwarded
     ? `，${d.protected} 条自动转发的资源已保护` : "";
   const truncated = d.truncated ? "（表格只显示前 500 条，删除时按全部清单执行）" : "";
   $("messageLine").textContent =
-    `可删 ${d.count} 条 · 合计 ${fmtSize(d.size)}${skipped}${protectedMsg}${truncated}`;
+    `可删 ${d.count} 条 · 合计 ${fmtSize(d.size)}${protectedMsg}${truncated}`;
 }
 
 /* ===================== 删除 ===================== */

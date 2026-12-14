@@ -222,16 +222,43 @@ class CleanupForwardedProtectionTest(unittest.TestCase):
                 self.assertEqual(all_items["protected"], 0)
 
 
-class LocalCopyCheckTest(unittest.TestCase):
-    def test_only_complete_files_are_deletable(self):
-        with tempfile.TemporaryDirectory() as td:
-            ok = Path(td) / "ok.bin"
-            ok.write_bytes(b"x" * 10)
-            small = Path(td) / "small.bin"
-            small.write_bytes(b"x" * 5)
-            self.assertTrue(t._local_copy_ok({"path": str(ok), "size": 10}))
-            self.assertFalse(t._local_copy_ok({"path": str(small), "size": 10}))
-            self.assertFalse(t._local_copy_ok({"path": str(Path(td) / "none.bin"), "size": 10}))
+class CleanupIgnoresLocalFileTest(unittest.TestCase):
+    """清理只认 A 库的下载成功记录：本地文件缺失/大小不符也照样可清理。"""
+
+    def test_missing_or_mismatched_files_are_still_cleanable(self):
+        import server as srv
+
+        conn = t.open_a_db(Path(self.td) / t.DB_NAME)
+        for path, msg_id, size in (("media/ok.jpg", 201, 10),
+                                    ("media/gone.jpg", 202, 10),
+                                    ("media/small.jpg", 203, 10)):
+            (Path(self.td) / path).parent.mkdir(parents=True, exist_ok=True)
+            conn.execute(
+                "INSERT INTO files(sha256,path,name,size,mime,kind,msg_id,grouped_id,"
+                "caption,date,mtime,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("abc", path, Path(path).name, size, "image/jpeg", "photo", msg_id, None,
+                 "", "2026-01-01T00:00:00+00:00", 0, "2026-01-01T00:00:00+00:00"),
+            )
+        conn.commit()
+        conn.close()
+        (Path(self.td) / "media/ok.jpg").write_bytes(b"x" * 10)
+        (Path(self.td) / "media/small.jpg").write_bytes(b"x" * 5)  # 大小不符
+        # media/gone.jpg 干脆不写：文件已被移出库目录
+
+        lib = {"id": "tmp", "name": "临时", "path": self.td}
+        with mock.patch.object(mlib, "load_libraries", lambda: ([lib], "tmp")), \
+             mock.patch.object(srv, "_watch_forwarded_ids", lambda: set()):
+            cands = srv.cleanup_candidates("tmp", include_forwarded=True)
+        self.assertEqual(sorted(it["msg_id"] for it in cands["items"]),
+                         [201, 202, 203])
+        self.assertEqual(cands["count"], 3)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
 
 
 class DurationTest(unittest.TestCase):

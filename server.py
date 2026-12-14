@@ -1152,7 +1152,7 @@ def start_retry_job(ids: list[int], *, lib_id=None) -> str | None:
 
 # --------------------------------------------------------------------------- #
 # 清理收藏：预览可删消息 + 二次确认后永久删除
-# 只有「媒体类型 + 本地文件仍在且大小与索引一致 + 未删过」的消息才进入清单。
+# 口径与下载判重一致：A 库有下载成功记录 + 媒体类型 + 未删过，不关注本地文件。
 # --------------------------------------------------------------------------- #
 MEDIA_KINDS = ("photo", "video", "animation", "sticker", "voice", "audio", "document")
 
@@ -1192,7 +1192,6 @@ def cleanup_candidates(library: str | None, since_s: str | None = None,
                 f"FROM files f WHERE {{where}} ORDER BY f.date DESC, f.msg_id DESC")
 
     items: list[dict] = []
-    skipped = 0
     protected_count = 0
     total_size = 0
     seen: set[int] = set()
@@ -1217,29 +1216,21 @@ def cleanup_candidates(library: str | None, since_s: str | None = None,
             if mid in protected:  # 自动转发的唯一副本，默认不允许清理
                 protected_count += 1
                 continue
-            full = out_dir / row["path"]
-            try:
-                actual = full.stat().st_size
-            except OSError:
-                skipped += 1  # 本地文件不见了，绝不能删云端
-                continue
-            if row["size"] is not None and actual != row["size"]:
-                skipped += 1  # 大小不符，可能没下完
-                continue
+            # 口径与下载判重一致：A 库有成功下载记录即可清理，不关注本地文件
+            # 是否还在、是否被改名/移出库目录（文件可能已被搬进其它库或归档）。
             seen.add(mid)
-            total_size += row["size"] or actual
+            total_size += row["size"] or 0
             items.append({
                 "msg_id": mid, "name": row["name"] or Path(row["path"]).name,
-                "path": row["path"], "abs_path": str(full),
-                "size": row["size"] or actual, "kind": row["kind"],
+                "path": row["path"], "abs_path": str(out_dir / row["path"]),
+                "size": row["size"] or 0, "kind": row["kind"],
                 "date": row["date"], "caption": row["caption"] or "",
                 "tags": [],
                 "grouped_id": row["grouped_id"],
                 "library_id": l["id"], "library_name": l["name"],
             })
     return {"library_id": lib["id"] if lib else None, "count": len(items),
-            "size": total_size, "skipped": skipped,
-            "protected": protected_count, "items": items}
+            "size": total_size, "protected": protected_count, "items": items}
 
 
 class Cleanup:
@@ -1294,7 +1285,7 @@ class Cleanup:
             self.done = self.total if not result["stopped"] else self.done
             head = "已停止" if result["stopped"] else "完成"
             self.message = (f"{head}：删除 {self.deleted} 条，失败 {self.failed} 条，"
-                            f"跳过 {self.skipped} 条（本地文件不完整或已删过）")
+                            f"跳过 {self.skipped} 条（已在别处删过）")
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1461,8 +1452,7 @@ class Handler(BaseHTTPRequestHandler):
             items = cands["items"]
             self.send_json({
                 "ok": True, "library_id": cands["library_id"], "count": cands["count"],
-                "size": cands["size"], "skipped": cands["skipped"],
-                "protected": cands["protected"],
+                "size": cands["size"], "protected": cands["protected"],
                 "items": items[:500], "truncated": len(items) > 500,
             })
             return
@@ -1838,7 +1828,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 chosen = [it for it in allowed if it["msg_id"] in ids]
             if not chosen:
-                self.send_error_json("没有可删除的消息：本地文件需完整且此前未删除过")
+                self.send_error_json("没有可删除的消息：请先下载成功且此前未删除过")
                 return
             targets = [{"id": it["msg_id"], "path": it["abs_path"], "size": it["size"]}
                        for it in chosen]

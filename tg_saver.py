@@ -830,23 +830,14 @@ async def _get_messages(engine, ids: list[int], control: "JobControl", emit, lab
                 return None
 
 
-def _local_copy_ok(item: dict) -> bool:
-    """本地文件仍在、大小与索引一致，才算“已安全下载”，才允许从云端删除。"""
-    try:
-        size = Path(item["path"]).stat().st_size
-    except (OSError, KeyError):
-        return False
-    expected = item.get("size")
-    return expected is None or size == expected
-
-
 async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl | None" = None,
                              emit=None) -> dict:
     """从 Telegram「收藏」中永久删除这些消息（revoke=True），返回统计。
 
     targets: [{"id": 消息ID, "path": 本地绝对路径, "size": 索引里的大小}]
-    删除前会再校验一次本地文件完整；每批 100 条，限流/断网可中断、可随时停止。
-    这不是“移到回收站”，Telegram 侧删除后不可恢复，本地文件是唯一副本。
+    只认 A 库的下载成功记录，不再校验本地文件——文件可能已被移出库目录或归档。
+    每批 100 条，限流/断网可中断、可随时停止。
+    这不是“移到回收站”，Telegram 侧删除后不可恢复。
     """
     control = control or JobControl()
     emit = emit or (lambda name, payload: None)
@@ -860,14 +851,8 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
         if control.stopped:
             break
         chunk = targets[start:start + 100]
-        ready = []
-        for it in chunk:
-            if _local_copy_ok(it):
-                ready.append(it)
-            else:
-                skipped.append(int(it["id"]))  # 本地缺文件或大小不符，绝不删云端
-        if ready:
-            ids = [int(it["id"]) for it in ready]
+        if chunk:
+            ids = [int(it["id"]) for it in chunk]
             aborted = False
             while True:
                 if control.stopped:
