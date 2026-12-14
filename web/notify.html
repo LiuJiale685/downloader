@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通知 · 收藏媒体库</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="app">
+
+<aside class="side">
+  <div class="logo">收藏媒体库</div>
+  <nav>
+    <a href="/download.html"><span class="ic">⬇</span><span class="lbl">下载管理</span></a>
+    <a href="/cleanup.html"><span class="ic">✕</span><span class="lbl">清理收藏</span></a>
+    <a href="/watch.html"><span class="ic">◉</span><span class="lbl">采集</span></a>
+    <a href="/notify.html" class="on"><span class="ic">✉</span><span class="lbl">通知</span></a>
+  </nav>
+  <div class="live" id="sideLive">
+    <div><span class="pulse"></span><span id="liveState">空闲</span></div>
+    <div class="p">进度 <b id="livePct">0</b>% · 下载 <b id="liveDl">0</b> / 共 <b id="liveTotal">0</b></div>
+    <div class="p" id="liveRetry" style="display:none"></div>
+  </div>
+</aside>
+
+<main class="app-main">
+  <div class="topbar">
+    <h2>钉钉通知</h2>
+    <div class="right">
+      <span class="pill" id="runPill">—</span>
+      <button class="ghost" id="btnRefresh">刷新</button>
+    </div>
+  </div>
+
+  <div style="padding:20px 22px 70px">
+
+    <!-- 运行状态 -->
+    <section class="card">
+      <div class="stats" id="stateRow"><span>加载中…</span></div>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        通知随 Web 服务同进程运行，配置保存在 <code>config.json</code> 的 <code>notify</code> 段。<br>
+        白天按整点推送下载进度，早上推送夜间总结与采集窗口汇总；每个下载任务结束时另发一条完成通知。
+        加签密钥留空表示不修改已保存的值。</p>
+    </section>
+
+    <!-- Webhook -->
+    <section class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <b style="font-size:13px">机器人 Webhook</b>
+        <span class="pill" id="secretPill">—</span>
+        <label class="muted" style="font-size:12px;margin-left:auto;display:flex;align-items:center;gap:6px">
+          <input type="checkbox" id="cfgEnabled" style="width:auto"> 启用钉钉通知
+        </label>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1 1 460px">
+          <label for="cfgWebhook">Webhook 地址</label>
+          <input id="cfgWebhook" autocomplete="off" spellcheck="false"
+                 placeholder="https://oapi.dingtalk.com/robot/send?access_token=...">
+        </div>
+        <div class="field" style="flex:1 1 300px">
+          <label for="cfgSecret">加签密钥（SEC 开头，可留空）</label>
+          <input id="cfgSecret" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="留空 = 不修改已保存的密钥">
+        </div>
+      </div>
+      <div class="row" style="margin-top:4px">
+        <div class="field" style="flex:1 1 300px">
+          <label for="cfgMobiles">@手机号（逗号分隔，可留空）</label>
+          <input id="cfgMobiles" autocomplete="off" spellcheck="false"
+                 placeholder="如 13800000000, 13900000000">
+        </div>
+        <div class="field">
+          <label>提醒方式</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="cfgAtAll" style="width:auto"> @所有人
+          </label>
+        </div>
+        <div class="field">
+          <label>任务完成通知</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="cfgOnJobDone" style="width:auto"> 下载任务结束时推送
+          </label>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="ghost" id="btnNotifyTest">发送测试消息</button>
+        <button class="ghost" id="btnClearSecret">清除已保存密钥</button>
+        <button class="primary" id="btnNotifySave">保存并应用</button>
+        <span class="muted" style="font-size:12px" id="notifyHint">
+          保存后会热重启通知调度线程，无需重启服务。</span>
+      </div>
+      <div id="notifyResult" style="margin-top:14px"></div>
+    </section>
+
+    <!-- 定时 -->
+    <section class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <b style="font-size:13px">定时发送</b>
+        <span class="muted" style="font-size:12px;margin-left:auto" id="nextHint">—</span>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="cfgHourlyFrom">小时通知起始（整点）</label>
+          <input type="number" id="cfgHourlyFrom" min="0" max="23" step="1" placeholder="8">
+        </div>
+        <div class="field">
+          <label for="cfgHourlyTo">小时通知结束（整点）</label>
+          <input type="number" id="cfgHourlyTo" min="0" max="23" step="1" placeholder="21">
+        </div>
+        <div class="field">
+          <label for="cfgMorningHour">早间总结（整点）</label>
+          <input type="number" id="cfgMorningHour" min="0" max="23" step="1" placeholder="7">
+        </div>
+        <div class="field">
+          <label for="cfgSlackMin">整点后补发窗口（分钟）</label>
+          <input type="number" id="cfgSlackMin" min="1" max="30" step="1" placeholder="5">
+        </div>
+      </div>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        小时通知只在起止整点之间发；起止填反会自动交换。补发窗口指整点后多少分钟内仍可发送
+        （服务重启或短暂抖动时补发），超过就跳过该整点。</p>
+    </section>
+
+    <!-- 配置摘要 -->
+    <section class="card" style="padding:0;overflow:hidden">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">
+        <b style="font-size:13px">当前生效配置</b>
+        <span class="muted" style="font-size:12px;margin-left:auto">只读，保存后刷新</span>
+      </div>
+      <div style="padding:0 16px 16px"><div class="stats" id="summaryRow"><span class="muted">—</span></div></div>
+    </section>
+
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app-common.js"></script>
+<script src="/app.js"></script>
+<script src="/notify.js"></script>
+</body>
+</html>

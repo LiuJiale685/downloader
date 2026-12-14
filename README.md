@@ -12,6 +12,7 @@ Telegram 收藏媒体的**下载 / 判重 / 采集 / 清理**服务。与媒体�
 
 - 登录/会话、限速与重试、断点续传、下载流水（A 库身份/元数据列）
 - 三层判重（A 记录 / unique_id / sha256 克隆）、持久化跳过黑名单
+- 失败流水（A 库 `failed_downloads`，只记没下成的，不进 `files`）
 - 抓取/采集（watch）、撤回前转发捕获、清理收藏
 - L1 原生缩略图落盘（`<sha>.thumb`）
 
@@ -32,6 +33,15 @@ pip install -r requirements.txt   :: tdjson
 - 媒体浏览/归档在媒体端：<http://127.0.0.1:8766/viewer.html>
 - 可用环境变量 `TG_PYTHON` 指定解释器。
 
+## 离线维护命令（不需要登录 Telegram）
+
+```bat
+python tg_saver.py --backfill-failed [--dry-run]   :: 用存量 messages.jsonl 重建失败流水
+python tg_saver.py --backfill-unique-ids           :: 从 raw 快照回填 remote_unique_id
+python tg_saver.py --rebucket-media [--dry-run]    :: 把存量媒体整理到 media/YYYY/MM/
+python tg_saver.py --thumbs-only                   :: 补齐已有文件的缩略图
+```
+
 ## 目录
 
 | 路径 | 说明 |
@@ -49,6 +59,13 @@ pip install -r requirements.txt   :: tdjson
 
 - **A 库** `library/index.sqlite`：仅身份/元数据列，本仓独占写入，媒体端只读。
   **有记录即视为已下过**：下载跳过的唯一依据，不需要 state 回写。
+- **失败流水** `library/index.sqlite` 的 `failed_downloads` 表：下载端自用，媒体端不读。
+  只记 `failed / missing / too_large / cancelled / blacklisted` 五种未完成状态
+  （`msg_id` 主键、含 `error / attempts / received / path` 等），成功入库时自动删除。
+  **故意不写进 `files`**：`files` 是「下成功」的身份流水，判重与清理收藏都按
+  「有记录即可跳过/可删」处理，失败行混入会被误判为已下载、甚至误删云端唯一副本；
+  且 `files.sha256` 非空，失败文件本就没有内容哈希。新增此表对既有读者透明，
+  因此**不升 `SCHEMA_VERSION`**。
 - **B 库** `library/media.sqlite`：业务全量，媒体端独占；本仓不打开、不写入。
 - 共享媒体目录与 `.thumbs/`：两端都读写；缩略图文件名规则由契约统一。
 - `contracts_dl.py` 必须与 `../media/contracts_media.py` **逐字一致**；规则漂移由

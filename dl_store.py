@@ -73,9 +73,36 @@ CREATE TABLE IF NOT EXISTS deleted_messages (
 );
 """
 
-# A 库（index.sqlite）：下载流水——仅身份列 + 判重索引 + deleted_messages（下载端自用）。
-# 不可变：只由下载成功写入，永不因归档/还原/打标修改或删除。
-A_SCHEMA = _A_FILES_TABLE_DDL + _FILES_INDEX_DDL + _DELETED_MESSAGES_DDL
+# 下载失败/未完成流水（下载端自用，媒体端不读）。
+# 单独成表而不是写进 files：files 是「下载成功」的身份流水，判重（_a_record_exists）
+# 与清理收藏都按「files 有记录即可跳过/可删」处理，失败行混进去会被误判为已下载。
+# 表内只保留「当前仍未成功落库」的消息：成功入库时由 clear_failed_download 删除。
+_FAILED_DOWNLOADS_DDL = """
+CREATE TABLE IF NOT EXISTS failed_downloads (
+    msg_id     INTEGER PRIMARY KEY,
+    status     TEXT,          -- failed / missing / too_large / cancelled / blacklisted
+    error      TEXT,
+    attempts   INTEGER,
+    received   INTEGER,       -- 失败时已收到的字节数（断点参考）
+    kind       TEXT,
+    name       TEXT,
+    size       INTEGER,
+    path       TEXT,          -- 目标落盘路径（库内相对路径）
+    date       TEXT,          -- 消息时间
+    failed_at  TEXT
+);
+"""
+
+# 记入 failed_downloads 的「失败」口径：只有真正没下成的才算，
+# exists / archived / skipped / deleted_remote / text 等正常跳过不记。
+FAILED_RECORD_STATUSES = ("failed", "missing", "too_large", "cancelled", "blacklisted")
+
+# A 库（index.sqlite）：下载流水——仅身份列 + 判重索引 + deleted_messages + failed_downloads。
+# 不可变：files 只由下载成功写入，永不因归档/还原/打标修改或删除。
+# 注：failed_downloads 是新增的附加表，对既有读者（只读 files）透明，
+# 故不升 SCHEMA_VERSION，避免媒体端因版本更高而拒开 A 库。
+A_SCHEMA = (_A_FILES_TABLE_DDL + _FILES_INDEX_DDL
+            + _DELETED_MESSAGES_DDL + _FAILED_DOWNLOADS_DDL)
 
 
 # --------------------------------------------------------------------------- #
@@ -585,6 +612,76 @@ def is_remote_deleted(conn: sqlite3.Connection, msg_id: int) -> bool:
         return row is not None
     except sqlite3.DatabaseError:
         return False
+
+
+# --------------------------------------------------------------------------- #
+# 失败下载流水（failed_downloads）
+# --------------------------------------------------------------------------- #
+def record_failed_download(conn: sqlite3.Connection, item: dict, info: dict) -> bool:
+    """把一条没下成的消息写入 failed_downloads（同 msg_id 覆盖为最新一次）。
+
+    仅在 info['status'] 属于 FAILED_RECORD_STATUSES 时写入；其余状态视为正常
+    跳过/成功，不记（成功入库由 clear_failed_download 负责删除旧记录）。
+    返回是否写入。任何库错误都不抛出——失败记账不能拖垮下载本身。
+    """
+    status = info.get("status")
+    if status not in FAILED_RECORD_STATUSES:
+        return False
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO failed_downloads(msg_id,status,error,attempts,"
+            "received,kind,name,size,path,date,failed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                int(item["id"]), status, info.get("error"), info.get("attempts"),
+                info.get("partial"), item.get("kind"), item.get("file_name"),
+                item.get("size"), info.get("path") or item.get("rel_path"),
+                item.get("date"), datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+    except sqlite3.DatabaseError:
+        return False
+    return True
+
+
+def clear_failed_download(conn: sqlite3.Connection, msg_id: int) -> None:
+    """消息已成功入库（downloaded/exists）时清掉它的失败记录。"""
+    try:
+        conn.execute("DELETE FROM failed_downloads WHERE msg_id=?", (int(msg_id),))
+    except sqlite3.DatabaseError:
+        pass
+
+
+def backfill_failed_downloads(conn: sqlite3.Connection, records: dict) -> dict:
+    """用存量 messages.jsonl 一次性重建 failed_downloads（不需要登录 Telegram）。
+
+    口径：
+      - records 里 file.status 属于失败集合的 → 写入 failed_downloads；
+      - 其余（成功/正常跳过）→ 确保 failed_downloads 里没有该 msg_id 的残留。
+    返回 {"scanned": N, "written": N, "cleared": N}。调用方负责 commit。
+    """
+    scanned = written = cleared = 0
+    for mid, rec in records.items():
+        info = rec.get("file")
+        if not isinstance(info, dict):
+            continue
+        scanned += 1
+        if info.get("status") in FAILED_RECORD_STATUSES:
+            item = {
+                "id": mid,
+                "kind": rec.get("kind"),
+                "size": info.get("size"),
+                "date": rec.get("date"),
+                "file_name": info.get("name"),
+                "rel_path": info.get("path"),
+            }
+            if record_failed_download(conn, item, info):
+                written += 1
+        else:
+            cleared += 1
+            clear_failed_download(conn, mid)
+    return {"scanned": scanned, "written": written, "cleared": cleared}
+
 
 
 # --------------------------------------------------------------------------- #

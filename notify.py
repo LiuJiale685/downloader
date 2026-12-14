@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""钉钉通知：白天每小时下载进度，早上总结夜间下载 + 采集窗口情况。
+"""钉钉通知：白天每小时下载进度，早上总结夜间下载 + 采集窗口情况，
+以及每个下载任务结束时的一条「任务完成」通知。
 
 挂在 server.py 的常驻线程里跑（与采集监听、增量扫描同进程），配置在 config.json
 的 notify 段；晚上按 hourly_to 之后到次日 hourly_from 之前不发小时通知。
+配置可在「通知」页面（/notify.html）里改，保存后热重启调度线程。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
@@ -61,6 +63,7 @@ DEFAULTS = {
     "hourly_to": 21,
     "morning_hour": 7,     # 早上总结的整点
     "slack_min": 5,        # 整点后多少分钟内仍补发（服务重启/短抖动）
+    "on_job_done": True,   # 每个下载任务结束时另发一条通知
     "state_path": "",      # 已发记录，缺省 downloads/notify_state.json
 }
 
@@ -92,6 +95,7 @@ def normalize_config(raw: dict | None) -> dict:
     except (TypeError, ValueError):
         cfg["slack_min"] = DEFAULTS["slack_min"]
     cfg["enabled"] = bool(cfg.get("enabled"))
+    cfg["on_job_done"] = bool(cfg.get("on_job_done", True))
     cfg["state_path"] = str(cfg.get("state_path") or "").strip()
     if cfg["hourly_from"] > cfg["hourly_to"]:
         cfg["hourly_from"], cfg["hourly_to"] = cfg["hourly_to"], cfg["hourly_from"]
@@ -369,6 +373,81 @@ def build_morning(now: datetime, stats: dict, job: dict | None, *,
 
 
 # --------------------------------------------------------------------------- #
+# 任务完成通知（下载任务结束时单独发一条）
+# --------------------------------------------------------------------------- #
+def build_job_done(now: datetime, summary: dict, *, library_name: str | None = None,
+                   task_name: str | None = None,
+                   started_at: str | None = None,
+                   error: str | None = None) -> tuple[str, str]:
+    """把任务 summary 事件打成一条完成通知（error 非空时标题为「任务失败」）。"""
+    by_user = bool(summary.get("by_user"))
+    head_word = "失败" if error else ("已结束" if by_user else "完成")
+    title = f"任务{head_word} {now:%m-%d %H:%M}"
+    lines = [f"### {title}"]
+    head = []
+    if library_name:
+        head.append(f"- 媒体库 {library_name}")
+    if task_name:
+        head.append(f"- 任务 {task_name}")
+    start = _parse_iso(started_at) if started_at else None
+    if start is not None:
+        head.append(f"- 耗时 {_fmt_eta((now - start).total_seconds())}")
+    if head:
+        lines += ["", "**任务**"] + head
+    if error:
+        lines += ["", "**错误**", f"- {error}"]
+
+    parts = [f"下载 {summary.get('downloaded', 0):,}",
+             f"跳过 {summary.get('skipped', 0):,}"]
+    if summary.get("blacklisted"):
+        parts.append(f"拉黑 {summary['blacklisted']:,}")
+    parts.append(f"失败 {summary.get('failed', 0):,}")
+    if summary.get("too_large"):
+        parts.append(f"超大跳过 {summary['too_large']:,}")
+    if summary.get("cancelled"):
+        parts.append(f"取消 {summary['cancelled']:,}")
+    lines += ["", "**结果**", "- " + " · ".join(parts)]
+
+    tail = [f"入库 {summary.get('indexed', 0):,}",
+            f"无标签 {summary.get('untagged', 0):,}"]
+    if summary.get("retry_rounds"):
+        tail.append(f"重试 {summary['retry_rounds']} 轮补回 {summary.get('recovered', 0):,}")
+    if summary.get("unfinished"):
+        tail.append(f"未处理 {summary['unfinished']:,}")
+    lines.append("- " + " · ".join(tail))
+    return title, "\n".join(lines)
+
+
+def job_done_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("enabled") and cfg.get("on_job_done")
+                and cfg.get("webhook_url"))
+
+
+def send_job_done_async(cfg: dict, summary: dict, *,
+                        library_name: str | None = None,
+                        task_name: str | None = None,
+                        started_at: str | None = None,
+                        error: str | None = None) -> bool:
+    """后台线程发任务完成通知（不阻塞下载收尾）；未启用时直接返回 False。"""
+    if not job_done_enabled(cfg):
+        return False
+    bot = DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
+                      at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+
+    def worker() -> None:
+        try:
+            title, text = build_job_done(
+                datetime.now(), summary, library_name=library_name,
+                task_name=task_name, started_at=started_at, error=error)
+            bot.send_markdown(title, text)
+        except Exception as exc:  # 通知失败绝不影响下载线程
+            logger.warning("任务完成通知发送异常：%s", exc)
+
+    threading.Thread(target=worker, daemon=True, name="notify-job-done").start()
+    return True
+
+
+# --------------------------------------------------------------------------- #
 # 定时调度
 # --------------------------------------------------------------------------- #
 class NotifyScheduler:
@@ -503,6 +582,98 @@ class NotifyScheduler:
 
 
 # --------------------------------------------------------------------------- #
+# 页面配置读写
+# --------------------------------------------------------------------------- #
+def status_payload(cfg: dict | None = None, *, running: bool = False,
+                   last_error: str | None = None) -> dict:
+    """给配置页用的只读视图：secret 不回传明文，只告诉页面是否已设置。"""
+    cfg = cfg or normalize_config(t.load_config().get("notify"))
+    return {
+        "config": {
+            "enabled": bool(cfg.get("enabled")),
+            "webhook_url": cfg.get("webhook_url") or "",
+            "secret_set": bool(cfg.get("secret")),
+            "at_mobiles": list(cfg.get("at_mobiles") or []),
+            "at_all": bool(cfg.get("at_all")),
+            "hourly_from": cfg.get("hourly_from"),
+            "hourly_to": cfg.get("hourly_to"),
+            "morning_hour": cfg.get("morning_hour"),
+            "slack_min": cfg.get("slack_min"),
+            "on_job_done": bool(cfg.get("on_job_done")),
+        },
+        "running": bool(running),
+        "last_error": last_error,
+        "next": _next_hint(cfg, datetime.now()),
+    }
+
+
+def _next_hint(cfg: dict, now: datetime) -> str:
+    """粗略提示下一次定时通知的时间，配置页展示用。"""
+    if not (cfg.get("enabled") and cfg.get("webhook_url")):
+        return "未启用"
+    candidates = []
+    for hour, label in ((int(cfg["morning_hour"]), "早间总结"),):
+        at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if at <= now:
+            at += timedelta(days=1)
+        candidates.append((at, label))
+    lo, hi = int(cfg["hourly_from"]), int(cfg["hourly_to"])
+    for hour in range(lo, hi + 1):
+        at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if at <= now:
+            at += timedelta(days=1)
+        candidates.append((at, "小时进度"))
+    at, label = min(candidates, key=lambda x: x[0])
+    return f"{at:%m-%d %H:%M} {label}"
+
+
+def merge_config_patch(body: dict, current: dict | None = None) -> dict:
+    """把页面提交的字段合并进现有 notify 配置；secret 留空表示保持不变。
+
+    返回 normalize 后的完整配置。webhook/密钥等非法值这里不做阻断（与
+    normalize_config 的容错一致），只有字段类型明显不对时才回退默认。
+    """
+    section = dict(current or t.load_config().get("notify") or {})
+    if "enabled" in body:
+        section["enabled"] = bool(body["enabled"])
+    if "webhook_url" in body:
+        section["webhook_url"] = str(body.get("webhook_url") or "").strip()
+    if body.get("secret"):  # 留空 = 不改动已保存的密钥
+        section["secret"] = str(body["secret"]).strip()
+    if "clear_secret" in body and body["clear_secret"]:
+        section["secret"] = ""
+    if "at_mobiles" in body:
+        raw = body.get("at_mobiles")
+        if isinstance(raw, str):
+            raw = [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()]
+        section["at_mobiles"] = [str(x) for x in raw] if isinstance(raw, list) else []
+    if "at_all" in body:
+        section["at_all"] = bool(body["at_all"])
+    for key in ("hourly_from", "hourly_to", "morning_hour", "slack_min"):
+        if key in body:
+            section[key] = body[key]
+    if "on_job_done" in body:
+        section["on_job_done"] = bool(body["on_job_done"])
+    return normalize_config(section)
+
+
+def send_test(cfg: dict) -> bool:
+    """配置页「发送测试消息」：用当前提交的配置真发一条。"""
+    bot = DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
+                      at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+    now = datetime.now()
+    title = f"钉钉通知测试 {now:%m-%d %H:%M}"
+    text = "\n".join([
+        f"### {title}", "",
+        "- 通知配置已生效，能收到这条说明 Webhook（及加签密钥）可用。",
+        f"- 小时通知 {cfg['hourly_from']}:00–{cfg['hourly_to']}:00，"
+        f"早间总结 {cfg['morning_hour']}:00。",
+        f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}",
+    ])
+    return bot.send_markdown(title, text)
+
+
+# --------------------------------------------------------------------------- #
 # 命令行
 # --------------------------------------------------------------------------- #
 def main() -> None:
@@ -511,6 +682,8 @@ def main() -> None:
     group.add_argument("--hourly", action="store_true", help="生成小时通知（默认）")
     group.add_argument("--morning", action="store_true", help="生成早间总结")
     parser.add_argument("--send", action="store_true", help="真实发送（默认只打印）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只打印不发送（默认行为，保留此参数便于脚本显式声明）")
     parser.add_argument("--webhook-url", default="", help="覆盖配置里的 Webhook")
     parser.add_argument("--secret", default="", help="覆盖配置里的加签密钥")
     args = parser.parse_args()

@@ -445,18 +445,21 @@ def _incremental_tick(checked: int = 0) -> None:
 NOTIFY: notify_mod.NotifyScheduler | None = None
 
 
-def start_notify_scheduler() -> None:
+def start_notify_scheduler() -> dict:
+    """按当前 config.json 启动通知调度线程；已在跑则直接返回运行状态。"""
     global NOTIFY
     if NOTIFY is not None:
-        return
+        return _notify_snapshot()
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not cfg.get("enabled") or not cfg.get("webhook_url"):
-        return
+        return _notify_snapshot()
     NOTIFY = notify_mod.NotifyScheduler(
         cfg, job_provider=JOB.snapshot, watch_cfg_provider=_watch_config)
     NOTIFY.start()
     print(f"  钉钉通知：{cfg['hourly_from']}:00–{cfg['hourly_to']}:00 每小时整点，"
-          f"{cfg['morning_hour']}:00 早间总结")
+          f"{cfg['morning_hour']}:00 早间总结，"
+          f"任务完成通知{'开启' if cfg.get('on_job_done') else '关闭'}")
+    return _notify_snapshot()
 
 
 def stop_notify_scheduler() -> None:
@@ -464,6 +467,49 @@ def stop_notify_scheduler() -> None:
     if NOTIFY is not None:
         NOTIFY.stop()
         NOTIFY = None
+
+
+def _notify_snapshot() -> dict:
+    scheduler = NOTIFY
+    return {"running": scheduler is not None,
+            "last_error": scheduler.last_error if scheduler else None}
+
+
+def reload_notify_scheduler() -> dict:
+    """配置保存后热重启调度线程（配置禁用时只停不起）。"""
+    stop_notify_scheduler()
+    return start_notify_scheduler()
+
+
+def notify_status() -> dict:
+    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+    snap = _notify_snapshot()
+    return {"ok": True,
+            **notify_mod.status_payload(cfg, running=snap["running"],
+                                        last_error=snap["last_error"])}
+
+
+def notify_save(body: dict) -> tuple[dict, int]:
+    """保存通知配置并热重启调度；webhook 为空时不允许开启。"""
+    cfg = t.load_config()
+    merged = notify_mod.merge_config_patch(body, cfg.get("notify"))
+    if merged["enabled"] and not merged["webhook_url"]:
+        return {"ok": False, "error": "开启通知前请先填写 Webhook 地址"}, 400
+    cfg["notify"] = merged
+    t.save_config(cfg)
+    snap = reload_notify_scheduler()
+    return {"ok": True, **notify_mod.status_payload(
+        merged, running=snap["running"], last_error=snap["last_error"])}, 200
+
+
+def notify_test(body: dict) -> dict:
+    """用页面当前填写的值发一条测试消息（不必先保存）。"""
+    cfg = notify_mod.merge_config_patch(body, t.load_config().get("notify"))
+    if not cfg["webhook_url"]:
+        return {"ok": False, "error": "未填写 Webhook 地址"}
+    if not notify_mod.send_test(cfg):
+        return {"ok": False, "error": "发送失败，请检查 Webhook 与加签密钥（详见服务日志）"}
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -930,6 +976,29 @@ def _task_event(task_id: str | None, name: str, payload: dict) -> None:
             _tasks_save()
 
 
+def _notify_job_done(task: dict | None, summary: dict | None = None,
+                     error: str | None = None) -> None:
+    """任务收尾时发钉钉通知（后台线程，失败不影响主流程）。"""
+    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+    if not notify_mod.job_done_enabled(cfg):
+        return
+    payload = dict(summary or {})
+    if not payload:  # 异常结束/被强制收尾：没有 summary 事件，用任务记录里的统计兜底
+        stats = (task or {}).get("stats") or {}
+        payload = {"failed": stats.get("failed", 0), "downloaded": stats.get("downloaded", 0),
+                   "skipped": stats.get("skipped", 0), "indexed": stats.get("indexed", 0),
+                   "untagged": stats.get("untagged", 0),
+                   "too_large": stats.get("too_large", 0),
+                   "cancelled": stats.get("cancelled", 0),
+                   "unfinished": (task or {}).get("unfinished", 0)}
+    notify_mod.send_job_done_async(
+        cfg, payload,
+        library_name=(task or {}).get("library_name"),
+        task_name=(task or {}).get("name"),
+        started_at=(task or {}).get("started_at"),
+        error=error)
+
+
 def _task_set_status(task_id: str | None, status: str, message: str | None = None,
                      clear_stats: bool = False) -> None:
     """立即更新任务状态（暂停/继续/结束/出错）。"""
@@ -949,6 +1018,15 @@ def _task_set_status(task_id: str | None, status: str, message: str | None = Non
         if status in ("done", "error"):
             task["finished_at"] = task["updated_at"]
         _tasks_save()
+
+
+def _task_brief(task_id: str | None) -> dict | None:
+    """取任务记录的只读副本，供通知使用（不暴露内部 _ 前缀字段）。"""
+    if not task_id:
+        return None
+    with _TASKS_LOCK:
+        task = _task_find(task_id)
+        return dict(task) if task is not None else None
 
 
 def _task_list(library_id: str | None = None) -> list[dict]:
@@ -1089,7 +1167,7 @@ def run_job(params: dict, lib: dict) -> None:
         engine = td_engine.get_engine(api_id, api_hash, proxy)
         if not engine.start():
             raise RuntimeError("tdlib_db 未登录，请先在命令行运行：python tg_saver.py --login")
-        await t.execute_job(
+        return await t.execute_job(
             engine, out_dir,
             since=since, until=until, only=only,
             limit=params.get("limit") or None,
@@ -1108,7 +1186,8 @@ def run_job(params: dict, lib: dict) -> None:
     def worker():
         JOB.started_at = datetime.now().isoformat(timespec="seconds")
         try:
-            run_pipeline_bounded(pipeline)
+            # execute_job 的返回值就是 summary 事件 payload，直接拿来发完成通知
+            summary = run_pipeline_bounded(pipeline)
         except Exception as exc:  # 任务级错误直接反馈到界面
             with JOB.lock:
                 JOB.status = "error"
@@ -1116,6 +1195,15 @@ def run_job(params: dict, lib: dict) -> None:
                 JOB.message = "任务失败"
                 JOB.finished_at = datetime.now().isoformat(timespec="seconds")
             _task_set_status(task_id, "error", f"任务失败：{exc}")
+            try:
+                _notify_job_done(_task_brief(task_id), error=str(exc))
+            except Exception:  # 通知绝不影响任务收尾
+                pass
+            return
+        try:
+            _notify_job_done(_task_brief(task_id), summary)
+        except Exception:  # 通知绝不影响任务收尾
+            pass
 
     thread = threading.Thread(target=worker, daemon=True)
     JOB.thread = thread
@@ -1409,6 +1497,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/watch/status":
             self.send_json({"ok": True, **watch_status()})
             return
+        if path == "/api/notify/status":
+            self.send_json(notify_status())
+            return
         if path == "/api/proxy":
             cfg = t.load_config()
             raw = (cfg.get("proxy") or "").strip()
@@ -1525,6 +1616,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/watch/restart":
             self.send_json({"ok": True, "listener": reload_watch_listener()})
+            return
+        if path == "/api/notify/config":
+            data, status = notify_save(self.read_json())
+            self.send_json(data, status)
+            return
+        if path == "/api/notify/test":
+            data = notify_test(self.read_json())
+            self.send_json(data, 200 if data.get("ok") else 400)
             return
         if path == "/api/start":
             if JOB.running:

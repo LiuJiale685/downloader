@@ -62,6 +62,8 @@ from dl_store import (  # noqa: F401  （重导出：下载端 A 侧符号）
     sha256_file, _migrate_files_table, open_a_db,
     _link_duplicate, lookup_duplicate, resolve_duplicate, _clone_as,
     index_file, index_text, is_remote_deleted,
+    record_failed_download, clear_failed_download, backfill_failed_downloads,
+    FAILED_RECORD_STATUSES,
     normalize_lib_path, default_library_path,
     library_out_dir, library_index_db_path, library_id_for_dir,
 )
@@ -1569,6 +1571,14 @@ async def execute_job(
                     info["partial"] = received
                 info["attempts"] = attempts
 
+                # 失败流水（A 库 failed_downloads，独立于 files）：
+                # 失败/未完成写一条，成功入库清掉旧记录。不写 files，避免判重与
+                # 清理收藏把「没下成」误判为「已下载」。
+                if info["status"] in FAILED_RECORD_STATUSES:
+                    record_failed_download(conn, it, info)
+                elif info["status"] in ("downloaded", "exists"):
+                    clear_failed_download(conn, it["id"])
+
                 if info["status"] == "paused":
                     # 暂停不推进进度也不改计数：恢复原记录，解除暂停后由外层重新排队
                     record["file"] = prev_file
@@ -2245,6 +2255,36 @@ def backfill_unique_ids(out_dir, *, limit: int | None = None,
     return summary
 
 
+def backfill_failed_cli(out_dir: Path, *, dry_run: bool = False,
+                        emit=None) -> dict:
+    """用存量 messages.jsonl 重建 A 库 failed_downloads（不需要登录 Telegram）。
+
+    口径与下载时一致：file.status 属于 failed/missing/too_large/cancelled/blacklisted
+    的写入 failed_downloads；其余（成功/正常跳过）确保表里没有该 msg_id 的残留。
+    dry_run 时只统计不落库。
+    """
+    out_dir = Path(out_dir).expanduser().resolve()
+    db_path = out_dir / DB_NAME
+    if not db_path.exists():
+        raise SystemExit(f"索引库不存在: {db_path}")
+    records = load_records(out_dir / MESSAGES_NAME)
+    if dry_run:
+        written = sum(
+            1 for rec in records.values()
+            if isinstance(rec.get("file"), dict)
+            and rec["file"].get("status") in FAILED_RECORD_STATUSES)
+        return {"scanned": len(records), "written": written, "cleared": 0,
+                "dry_run": True}
+    conn = open_a_db(db_path)
+    try:
+        summary = backfill_failed_downloads(conn, records)
+        conn.commit()
+    finally:
+        conn.close()
+    summary["dry_run"] = False
+    return summary
+
+
 def cli_emit(name: str, payload: dict) -> None:
     """命令行下的进度输出。"""
     if name == "file_start":
@@ -2356,6 +2396,16 @@ async def run(args) -> None:
               f"跳过 {summary['skipped']}，缺失 {summary['missing']}，冲突 {summary['conflicts']}")
         if dry_run:
             print("  以上为预演结果，未改动磁盘与数据库；去掉 --dry-run 执行实际迁移。")
+        return
+
+    if getattr(args, "backfill_failed", False):
+        dry_run = bool(getattr(args, "dry_run", False))
+        print(f"{'预演' if dry_run else '回填'}失败流水: {out_dir}")
+        summary = backfill_failed_cli(out_dir, dry_run=dry_run)
+        print(f"  扫描消息 {summary['scanned']} 条，写入失败 {summary['written']} 条"
+              f"，清理非失败记录 {summary['cleared']} 条")
+        if dry_run:
+            print("  以上为预演结果，未改动数据库；去掉 --dry-run 执行实际回填。")
         return
 
     if getattr(args, "backfill_unique_ids", False):
@@ -2557,6 +2607,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "不需要登录 Telegram）")
     parser.add_argument("--rebucket-media", action="store_true",
                         help="把存量媒体整理到 media/YYYY/MM/ 分桶目录（不需要登录 Telegram）")
+    parser.add_argument("--backfill-failed", action="store_true", dest="backfill_failed",
+                        help="用存量 messages.jsonl 重建 A 库 failed_downloads 失败流水"
+                             "（不需要登录 Telegram）")
     parser.add_argument("--watch", action="store_true",
                         help="常驻监听目标群，把管理员发的媒体在撤回前转发进收藏（见 watch.py）")
     parser.add_argument("--watch-dry-run", action="store_true", dest="watch_dry_run",
@@ -2567,7 +2620,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--watch-init", action="store_true", dest="watch_init",
                         help="交互式配置 watch.target_chat_id 与 sender_allow 并写入 config.json")
     parser.add_argument("--dry-run", action="store_true",
-                        help="配合 --rebucket-media：只预演统计，不移动文件、不改数据库")
+                        help="配合 --rebucket-media / --backfill-failed：只预演统计，不落库")
     return parser
 
 
