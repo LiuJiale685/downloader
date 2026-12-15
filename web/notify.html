@@ -39,8 +39,8 @@
       <div class="stats" id="stateRow"><span>加载中…</span></div>
       <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
         通知随 Web 服务同进程运行，配置保存在 <code>config.json</code> 的 <code>notify</code> 段。<br>
-        白天按整点推送下载进度，早上推送夜间总结与采集窗口汇总；每个下载任务结束时另发一条完成通知。
-        加签密钥留空表示不修改已保存的值。</p>
+        优先级：<b>发送测试消息最高</b>（任何时候都能发）；其次<b>静默时段</b>，时段内其余通知一律不发；
+        再次是小时进度通知与任务完成 / 采集对账通知。加签密钥留空表示不修改已保存的值。</p>
     </section>
 
     <!-- Webhook -->
@@ -82,6 +82,12 @@
             <input type="checkbox" id="cfgOnJobDone" style="width:auto"> 下载任务结束时推送
           </label>
         </div>
+        <div class="field">
+          <label>采集对账通知</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="cfgOnReconcile" style="width:auto"> 每个对账窗口推送命中/重复
+          </label>
+        </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
         <button class="ghost" id="btnNotifyTest">发送测试消息</button>
@@ -93,33 +99,40 @@
       <div id="notifyResult" style="margin-top:14px"></div>
     </section>
 
-    <!-- 定时 -->
+    <!-- 静默与节奏 -->
     <section class="card">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
-        <b style="font-size:13px">定时发送</b>
+        <b style="font-size:13px">静默时段与发送节奏</b>
         <span class="muted" style="font-size:12px;margin-left:auto" id="nextHint">—</span>
       </div>
       <div class="row">
         <div class="field">
-          <label for="cfgHourlyFrom">小时通知起始（整点）</label>
-          <input type="number" id="cfgHourlyFrom" min="0" max="23" step="1" placeholder="8">
+          <label for="cfgQuietStart">静默开始（HH:MM）</label>
+          <input type="time" id="cfgQuietStart" placeholder="20:00">
         </div>
         <div class="field">
-          <label for="cfgHourlyTo">小时通知结束（整点）</label>
-          <input type="number" id="cfgHourlyTo" min="0" max="23" step="1" placeholder="21">
+          <label for="cfgQuietEnd">静默结束（HH:MM）</label>
+          <input type="time" id="cfgQuietEnd" placeholder="07:00">
         </div>
         <div class="field">
-          <label for="cfgMorningHour">早间总结（整点）</label>
-          <input type="number" id="cfgMorningHour" min="0" max="23" step="1" placeholder="7">
+          <label for="cfgInterval">小时通知间隔（小时）</label>
+          <input type="number" id="cfgInterval" min="1" max="24" step="1" placeholder="1">
         </div>
         <div class="field">
           <label for="cfgSlackMin">整点后补发窗口（分钟）</label>
           <input type="number" id="cfgSlackMin" min="1" max="30" step="1" placeholder="5">
         </div>
+        <div class="field">
+          <label>触发条件</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="cfgOnlyActive" style="width:auto"> 仅有任务/新增时才发
+          </label>
+        </div>
       </div>
       <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
-        小时通知只在起止整点之间发；起止填反会自动交换。补发窗口指整点后多少分钟内仍可发送
-        （服务重启或短暂抖动时补发），超过就跳过该整点。</p>
+        静默时段支持跨零点（如 20:00–07:00），期间除测试消息外一律不发；起止相同表示不设静默。<br>
+        小时通知按「间隔」发送，勾选「仅有任务/新增时才发」后空闲时段不再打扰。补发窗口指整点后
+        多少分钟内仍可发送（服务重启或短暂抖动时补发），超过就跳过该整点。</p>
     </section>
 
     <!-- 配置摘要 -->

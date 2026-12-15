@@ -188,7 +188,7 @@ class GateTest(TestBase):
                                                 datetime(2100, 1, 1)), 0)
 
     def test_sender_not_allowed_blocked(self):
-        """闸门②：非白名单发送者记 blocked_sender，无转发。"""
+        """闸门②：非白名单发送者被静默丢弃（不入库），无转发。"""
         wr, _ = self.make_watcher()
 
         async def go():
@@ -198,10 +198,10 @@ class GateTest(TestBase):
         self.run_async(go())
         self.assertEqual(len(self.engine.forward_calls), 0)
         rows = self.ledger.hits_between(datetime(2000, 1, 1), datetime(2100, 1, 1))
-        self.assertEqual([r["status"] for r in rows], [w.BLOCK_SENDER])
+        self.assertEqual(rows, [])
 
     def test_text_message_blocked_kind(self):
-        """闸门③：文字/表情记 blocked_kind，无转发。"""
+        """闸门③：文字/表情被静默丢弃（不入库），无转发。"""
         wr, _ = self.make_watcher()
 
         async def go():
@@ -212,7 +212,7 @@ class GateTest(TestBase):
         self.run_async(go())
         self.assertEqual(len(self.engine.forward_calls), 0)
         rows = self.ledger.hits_between(datetime(2000, 1, 1), datetime(2100, 1, 1))
-        self.assertEqual(rows[0]["status"], w.BLOCK_KIND)
+        self.assertEqual(rows, [])
 
 
 # --------------------------------------------------------------------------- #
@@ -496,8 +496,8 @@ class ReconcileTest(TestBase):
                 "SELECT key FROM watch_reconcile").fetchone()
         self.assertEqual(row["key"], "2026-12-09@00:00")
 
-    def test_report_lists_hits_and_blocks(self):
-        """观察期报告：命中与拦截都要出现。"""
+    def test_report_lists_hits(self):
+        """观察期报告：只列命中，被闸门挡下的不再出现。"""
         cfg = base_cfg(dry_run=True, windows=["19:30"])
         wr, _ = self.make_watcher(cfg=cfg)
 
@@ -510,8 +510,8 @@ class ReconcileTest(TestBase):
         self.run_async(go())
         report = w.format_report(self.ledger, "2026-12-08")
         self.assertIn("dry-run 未执行", report)
-        self.assertIn("闸门②拒绝", report)
-        self.assertIn("命中 2 条 / 拦截 1 条", report)
+        self.assertIn("命中 2 条", report)
+        self.assertNotIn("拦截", report)
 
     def _watcher_with_reconcile_cb(self, cfg, started_at, cb):
         self.clock.wall = started_at

@@ -39,7 +39,7 @@
       <div class="stats" id="stateRow"><span>加载中…</span></div>
       <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
         监听器随 Web 服务同进程运行，台账写在 <code>downloads/watch.sqlite</code>。<br>
-        dry-run 模式只判定不转发；「拦截」指命中目标群但被发送者/类型/文件闸门挡下的消息。</p>
+        dry-run 模式只判定不转发；被发送者/类型/文件闸门挡下的消息直接忽略，不入库也不展示。</p>
     </section>
 
     <!-- 目标群与管理员 -->
@@ -109,10 +109,8 @@
             <th style="width:110px">体积</th>
             <th style="width:90px">失败</th>
             <th style="width:90px">撤回未转</th>
-            <th style="width:90px">拦截</th>
-            <th></th>
           </tr></thead>
-          <tbody id="dayRows"><tr><td colspan="7" class="empty">暂无记录</td></tr></tbody>
+          <tbody id="dayRows"><tr><td colspan="5" class="empty">暂无记录</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -131,15 +129,13 @@
       <div style="max-height:46vh;overflow:auto">
         <table class="files" style="table-layout:fixed">
           <thead><tr>
-            <th style="width:150px">时间</th>
-            <th style="width:150px">发送者</th>
+            <th style="width:140px">时间</th>
             <th style="width:90px">类型</th>
-            <th style="width:110px">大小</th>
-            <th style="width:120px">相册</th>
-            <th style="width:150px">状态</th>
-            <th>说明</th>
+            <th style="width:100px">大小</th>
+            <th>文件</th>
+            <th style="width:130px">状态</th>
           </tr></thead>
-          <tbody id="hitRows"><tr><td colspan="7" class="empty">暂无记录</td></tr></tbody>
+          <tbody id="hitRows"><tr><td colspan="5" class="empty">暂无记录</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -153,11 +149,35 @@
       <div style="max-height:28vh;overflow:auto">
         <table class="files" style="table-layout:fixed">
           <thead><tr>
-            <th style="width:260px">窗口</th>
-            <th style="width:180px">对账时间</th>
+            <th style="width:240px">窗口</th>
+            <th style="width:160px">对账时间</th>
+            <th style="width:150px">命中 / 重复</th>
             <th>结果</th>
           </tr></thead>
-          <tbody id="recRows"><tr><td colspan="3" class="empty">暂无对账记录</td></tr></tbody>
+          <tbody id="recRows"><tr><td colspan="4" class="empty">暂无对账记录</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 对账下钻：某个窗口的命中文件清单 -->
+    <section class="card" id="recDetailCard" style="padding:0;overflow:hidden;display:none">
+      <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">对账明细</b>
+        <span class="pill" id="recDetailKey">—</span>
+        <span class="muted" style="font-size:12px" id="recDetailStat"></span>
+        <button class="ghost" id="btnRecDetailClose" style="font-size:12px;margin-left:auto">收起</button>
+      </div>
+      <div style="max-height:40vh;overflow:auto">
+        <table class="files" style="table-layout:fixed">
+          <thead><tr>
+            <th style="width:140px">时间</th>
+            <th style="width:80px">msg</th>
+            <th style="width:90px">类型</th>
+            <th style="width:100px">大小</th>
+            <th>文件</th>
+            <th style="width:120px">是否重复</th>
+          </tr></thead>
+          <tbody id="recDetailRows"><tr><td colspan="6" class="empty">暂无记录</td></tr></tbody>
         </table>
       </div>
     </section>

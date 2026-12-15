@@ -20,9 +20,11 @@ function fillForm(cfg){
   $("cfgMobiles").value = (cfg.at_mobiles || []).join(", ");
   $("cfgAtAll").checked = !!cfg.at_all;
   $("cfgOnJobDone").checked = !!cfg.on_job_done;
-  $("cfgHourlyFrom").value = cfg.hourly_from;
-  $("cfgHourlyTo").value = cfg.hourly_to;
-  $("cfgMorningHour").value = cfg.morning_hour;
+  $("cfgOnReconcile").checked = !!cfg.on_reconcile;
+  $("cfgQuietStart").value = cfg.quiet_start || "";
+  $("cfgQuietEnd").value = cfg.quiet_end || "";
+  $("cfgInterval").value = cfg.hourly_interval_h;
+  $("cfgOnlyActive").checked = !!cfg.hourly_only_when_active;
   $("cfgSlackMin").value = cfg.slack_min;
   nv.filled = true;
 }
@@ -46,8 +48,11 @@ function renderStatus(d){
   bits.push(cfg.on_job_done
     ? `<span class="pill ok">任务完成通知：开</span>`
     : `<span class="pill">任务完成通知：关</span>`);
-  bits.push(`<span class="muted">小时通知 ${cfg.hourly_from}:00–${cfg.hourly_to}:00</span>`);
-  bits.push(`<span class="muted">早间总结 ${cfg.morning_hour}:00</span>`);
+  bits.push(cfg.on_reconcile
+    ? `<span class="pill ok">采集对账通知：开</span>`
+    : `<span class="pill">采集对账通知：关</span>`);
+  bits.push(`<span class="muted">小时通知 每 ${cfg.hourly_interval_h} 小时</span>`);
+  bits.push(`<span class="muted">静默 ${cfg.quiet_start}–${cfg.quiet_end}</span>`);
   if(d.last_error) bits.push(`<span class="pill err" title="${escapeHtml(d.last_error)}">上次发送失败</span>`);
   $("stateRow").innerHTML = bits.join(" ");
 
@@ -61,10 +66,12 @@ function renderStatus(d){
     ["加签", cfg.secret_set ? "已设置" : "未设置"],
     ["@手机号", (cfg.at_mobiles || []).length ? escapeHtml((cfg.at_mobiles || []).join("、")) : "—"],
     ["@所有人", cfg.at_all ? "是" : "否"],
-    ["小时通知", `${cfg.hourly_from}:00–${cfg.hourly_to}:00`],
-    ["早间总结", `${cfg.morning_hour}:00`],
+    ["静默时段", `${cfg.quiet_start}–${cfg.quiet_end}`],
+    ["小时间隔", `每 ${cfg.hourly_interval_h} 小时`],
+    ["仅有任务/新增才发", cfg.hourly_only_when_active ? "是" : "否"],
     ["补发窗口", `${cfg.slack_min} 分钟`],
     ["任务完成通知", cfg.on_job_done ? "开启" : "关闭"],
+    ["采集对账通知", cfg.on_reconcile ? "开启" : "关闭"],
   ];
   $("summaryRow").innerHTML = statBits(summary);
 
@@ -80,9 +87,11 @@ function payload(){
     at_mobiles: mobiles,
     at_all: $("cfgAtAll").checked,
     on_job_done: $("cfgOnJobDone").checked,
-    hourly_from: $("cfgHourlyFrom").value,
-    hourly_to: $("cfgHourlyTo").value,
-    morning_hour: $("cfgMorningHour").value,
+    on_reconcile: $("cfgOnReconcile").checked,
+    quiet_start: $("cfgQuietStart").value,
+    quiet_end: $("cfgQuietEnd").value,
+    hourly_interval_h: $("cfgInterval").value,
+    hourly_only_when_active: $("cfgOnlyActive").checked,
     slack_min: $("cfgSlackMin").value,
   };
   const secret = $("cfgSecret").value.trim();
@@ -173,7 +182,8 @@ function init(){
   $("btnNotifyTest").onclick = sendTest;
   $("btnClearSecret").onclick = clearSecret;
   ["cfgEnabled","cfgWebhook","cfgSecret","cfgMobiles","cfgAtAll","cfgOnJobDone",
-   "cfgHourlyFrom","cfgHourlyTo","cfgMorningHour","cfgSlackMin"].forEach(id => {
+   "cfgOnReconcile","cfgQuietStart","cfgQuietEnd","cfgInterval","cfgOnlyActive",
+   "cfgSlackMin"].forEach(id => {
     $(id).addEventListener("input", () => { nv.filled = true; });
     $(id).addEventListener("change", () => { nv.filled = true; });
   });

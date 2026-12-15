@@ -166,8 +166,10 @@ CREATE TABLE IF NOT EXISTS watch_hits (
     kind          TEXT,
     file_size     INTEGER,
     album_id      INTEGER,
-    status        TEXT NOT NULL,   -- pending/forwarded/dry_run/failed/missed/blocked_*
+    status        TEXT NOT NULL,   -- pending/forwarded/dry_run/failed/missed
     reason        TEXT,
+    file_name     TEXT,            -- 原始文件名（对账详情展示用）
+    unique_id     TEXT,            -- Telegram file_unique_id（与库内判重对齐）
     created_at    TEXT,
     updated_at    TEXT,
     UNIQUE(chat_id, source_msg_id)
@@ -204,6 +206,10 @@ BLOCK_SENDER = "blocked_sender"
 BLOCK_KIND = "blocked_kind"
 BLOCK_EMPTY = "blocked_empty"
 
+# 拦截类记录不再入库；老台账里可能残留这些行，所有查询一律排除。
+BLOCKED_PREFIX = "blocked_"
+HIT_STATUSES = (STATUS_PENDING, STATUS_FORWARDED, STATUS_DRY_RUN)
+
 
 class WatchLedger:
     """watch_hits / watch_forwards 两个账本表的读写（唯一约束承担 I2 去重）。"""
@@ -224,8 +230,16 @@ class WatchLedger:
         except sqlite3.DatabaseError:
             pass
         self.conn.executescript(SCHEMA)
+        self._migrate_columns()
         self.conn.commit()
         self._lock = threading.Lock()
+
+    def _migrate_columns(self) -> None:
+        """老台账补列：file_name / unique_id（CREATE TABLE IF NOT EXISTS 不会改已存在的表）。"""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(watch_hits)")}
+        for name in ("file_name", "unique_id"):
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE watch_hits ADD COLUMN {name} TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -238,16 +252,17 @@ class WatchLedger:
     def record_hit(self, chat_id: int, msg_id: int, *, status: str,
                    sender_id: int | None = None, kind: str | None = None,
                    file_size: int | None = None, album_id: int | None = None,
-                   reason: str | None = None) -> bool:
+                   reason: str | None = None, file_name: str | None = None,
+                   unique_id: str | None = None) -> bool:
         """写一条命中；已存在同 (chat_id, msg_id) 时返回 False（重复投递，直接丢弃）。"""
         now = self._iso_now()
         with self._lock:
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO watch_hits(chat_id, source_msg_id, sender_id, kind,"
-                " file_size, album_id, status, reason, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                " file_size, album_id, status, reason, file_name, unique_id,"
+                " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (chat_id, msg_id, sender_id, kind, file_size, album_id or None,
-                 status, reason, now, now))
+                 status, reason, file_name, unique_id, now, now))
             self.conn.commit()
             return cur.rowcount > 0
 
@@ -309,7 +324,8 @@ class WatchLedger:
 
     def count_hits(self, start: datetime, end: datetime,
                    statuses: tuple[str, ...] = ()) -> int:
-        sql = ("SELECT COUNT(*) AS n FROM watch_hits WHERE created_at>=? AND created_at<?")
+        sql = ("SELECT COUNT(*) AS n FROM watch_hits WHERE created_at>=? AND created_at<?"
+               " AND status NOT LIKE 'blocked%'")
         args: list = [start.isoformat(), end.isoformat()]
         if statuses:
             sql += f" AND status IN ({','.join('?' * len(statuses))})"
@@ -320,7 +336,8 @@ class WatchLedger:
 
     def hits_between(self, start: datetime, end: datetime,
                      statuses: tuple[str, ...] = ()) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM watch_hits WHERE created_at>=? AND created_at<?"
+        sql = ("SELECT * FROM watch_hits WHERE created_at>=? AND created_at<?"
+               " AND status NOT LIKE 'blocked%'")
         args: list = [start.isoformat(), end.isoformat()]
         if statuses:
             sql += f" AND status IN ({','.join('?' * len(statuses))})"
@@ -331,9 +348,10 @@ class WatchLedger:
 
     # -- 统计（Web 采集页用） -------------------------------------------- #
     def window_stats(self, start: datetime, end: datetime) -> dict:
-        """某时间窗内的汇总计数：用于「当前窗口采集状态」卡片。"""
+        """某时间窗内的汇总计数：用于「当前窗口采集状态」卡片（不再统计拦截）。"""
         sql = ("SELECT status, COUNT(*) AS n, COALESCE(SUM(file_size),0) AS bytes"
-               " FROM watch_hits WHERE created_at>=? AND created_at<? GROUP BY status")
+               " FROM watch_hits WHERE created_at>=? AND created_at<?"
+               " AND status NOT LIKE 'blocked%' GROUP BY status")
         with self._lock:
             rows = self.conn.execute(sql, (start.isoformat(), end.isoformat())).fetchall()
             fwd = self.conn.execute(
@@ -341,19 +359,14 @@ class WatchLedger:
                 " AND created_at<? AND status=?", (start.isoformat(), end.isoformat(),
                                                    STATUS_FORWARDED)).fetchone()
         by_status = {r["status"]: int(r["n"]) for r in rows}
-        ok = sum(by_status.get(s, 0) for s in
-                 (STATUS_PENDING, STATUS_FORWARDED, STATUS_DRY_RUN))
+        ok = sum(by_status.get(s, 0) for s in HIT_STATUSES)
         return {
             "hits": ok,
             "bytes": sum(int(r["bytes"] or 0) for r in rows
-                         if r["status"] in (STATUS_PENDING, STATUS_FORWARDED,
-                                            STATUS_DRY_RUN)),
+                         if r["status"] in HIT_STATUSES),
             "forwarded": int(fwd["n"] if fwd else 0),
             "failed": by_status.get(STATUS_FAILED, 0),
             "missed": by_status.get(STATUS_MISSED, 0),
-            "blocked_sender": by_status.get(BLOCK_SENDER, 0),
-            "blocked_kind": by_status.get(BLOCK_KIND, 0),
-            "blocked_empty": by_status.get(BLOCK_EMPTY, 0),
             "by_status": by_status,
         }
 
@@ -362,31 +375,30 @@ class WatchLedger:
         # created_at 是带时区偏移的 ISO 串，前 10 位即本地日期
         sql = ("SELECT substr(created_at,1,10) AS day, status, COUNT(*) AS n,"
                " COALESCE(SUM(file_size),0) AS bytes FROM watch_hits"
-               " WHERE created_at>=? AND created_at<? GROUP BY day, status")
+               " WHERE created_at>=? AND created_at<? AND status NOT LIKE 'blocked%'"
+               " GROUP BY day, status")
         with self._lock:
             rows = self.conn.execute(sql, (start.isoformat(), end.isoformat())).fetchall()
         days: dict[str, dict] = {}
         for r in rows:
             d = days.setdefault(r["day"], {"date": r["day"], "hits": 0, "bytes": 0,
-                                           "failed": 0, "missed": 0, "blocked": 0})
+                                           "failed": 0, "missed": 0})
             st, n = r["status"], int(r["n"])
-            if st in (STATUS_PENDING, STATUS_FORWARDED, STATUS_DRY_RUN):
+            if st in HIT_STATUSES:
                 d["hits"] += n
                 d["bytes"] += int(r["bytes"] or 0)
             elif st == STATUS_FAILED:
                 d["failed"] += n
             elif st == STATUS_MISSED:
                 d["missed"] += n
-            else:
-                d["blocked"] += n
         return [days[k] for k in sorted(days, reverse=True)]
 
     def recent_hits(self, limit: int = 200, date: str | None = None) -> list[dict]:
-        """最近的命中/拦截明细（可选按日期过滤），供历史列表。"""
-        sql = "SELECT * FROM watch_hits"
+        """最近的命中明细（可选按日期过滤），供历史列表；拦截记录不再展示。"""
+        sql = "SELECT * FROM watch_hits WHERE status NOT LIKE 'blocked%'"
         args: list = []
         if date:
-            sql += " WHERE substr(created_at,1,10)=?"
+            sql += " AND substr(created_at,1,10)=?"
             args.append(date)
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(int(limit))
@@ -402,15 +414,18 @@ class WatchLedger:
         return [dict(r) for r in rows]
 
     def last_hit(self) -> dict | None:
-        """最近一条命中/拦截记录（Web 页判断「监听是否有产出」用）。"""
+        """最近一条命中记录（Web 页判断「监听是否有产出」用）；拦截不入账。"""
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM watch_hits ORDER BY id DESC LIMIT 1").fetchone()
+                "SELECT * FROM watch_hits WHERE status NOT LIKE 'blocked%'"
+                " ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     def has_data(self) -> bool:
         with self._lock:
-            row = self.conn.execute("SELECT 1 FROM watch_hits LIMIT 1").fetchone()
+            row = self.conn.execute(
+                "SELECT 1 FROM watch_hits WHERE status NOT LIKE 'blocked%' LIMIT 1"
+            ).fetchone()
         return row is not None
 
     # -- reconcile ------------------------------------------------------- #
@@ -443,6 +458,8 @@ class Decision:
     size: int | None = None
     album_id: int | None = None
     sender_id: int | None = None
+    file_name: str | None = None
+    unique_id: str | None = None
 
 
 def decide(m: dict, cfg: dict) -> Decision:
@@ -461,8 +478,9 @@ def decide(m: dict, cfg: dict) -> Decision:
     if not msg.file_id or not size:
         return Decision(False, BLOCK_EMPTY, kind=kind, size=size, sender_id=uid)
     album = int(m.get("media_album_id") or 0)
+    name = msg.file.name if msg.file and msg.file.name else None
     return Decision(True, kind=kind, size=size, album_id=album or None,
-                    sender_id=uid)
+                    sender_id=uid, file_name=name, unique_id=msg.unique_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -584,7 +602,7 @@ class Watcher:
                  out_dir: Path | str | None = None,
                  clock_ms=None, wall_clock=None,
                  gate: ForwardGate | None = None, on_alarm=None,
-                 on_reconcile=None,
+                 on_reconcile=None, on_reconcile_report=None,
                  log: bool = True) -> None:
         self.engine = engine
         self.cfg = cfg
@@ -597,6 +615,7 @@ class Watcher:
             gap_ms=cfg["forward_gap_ms"], max_per_min=cfg["max_forwards_per_minute"])
         self.on_alarm = on_alarm
         self.on_reconcile = on_reconcile
+        self.on_reconcile_report = on_reconcile_report
         self.log_enabled = log
         self.buffer = AlbumBuffer(cfg["album_strategy"], cfg["album_window_ms"],
                                  cfg["album_hard_cap_ms"])
@@ -679,14 +698,11 @@ class Watcher:
             return
         d = decide(m, self.cfg)
         if not d.ok:
-            # 拦截日志：命中闸门①但被②③④挡下，记原因便于回溯配置错误
-            self.ledger.record_hit(chat_id, msg_id, status=d.reason,
-                                   sender_id=d.sender_id, kind=d.kind,
-                                   file_size=d.size, album_id=d.album_id)
-            return
+            return  # 拦截不记账、不入库、不展示（只影响当前消息，不影响对账）
         status = STATUS_DRY_RUN if self.dry_run else STATUS_PENDING
         if not self.ledger.record_hit(chat_id, msg_id, status=status, sender_id=d.sender_id,
-                                      kind=d.kind, file_size=d.size, album_id=d.album_id):
+                                      kind=d.kind, file_size=d.size, album_id=d.album_id,
+                                      file_name=d.file_name, unique_id=d.unique_id):
             return  # 重复投递（I2），不入缓冲
         item = {"msg_id": msg_id, "size": d.size, "kind": d.kind,
                 "album_id": d.album_id}
@@ -821,16 +837,21 @@ class Watcher:
         """执行到期窗口对账：零命中即告警；返回告警文本列表（供调用方展示）。
 
         每真实对账一个窗口就回调 on_reconcile（供 Web 侧顺带跑一次增量入库）；
-        没有到期窗口时不触发，避免每轮空转。
+        没有到期窗口时不触发，避免每轮空转。本轮各窗口的「命中 / 重复」汇总通过
+        on_reconcile_report 回调（钉钉对账通知用），命中去重口径由调用方提供。
         """
         alerts: list[str] = []
         delay = int(self.cfg.get("reconcile_delay_min", 30))
         checked = 0
+        rows: list[dict] = []
         for key, start, label in self.due_reconcile_keys():
             end = start + timedelta(minutes=delay)
-            n = self.ledger.count_hits(
-                start, end,
-                (STATUS_PENDING, STATUS_FORWARDED, STATUS_DRY_RUN))
+            n = self.ledger.count_hits(start, end, HIT_STATUSES)
+            stats = self.ledger.window_stats(start, end)
+            rows.append({"label": label, "start": start, "end": end,
+                         "hits": n, "duplicates": 0,
+                         "failed": stats.get("failed", 0),
+                         "missed": stats.get("missed", 0)})
             if n == 0:
                 msg = (f"{label} 窗口零命中（{start.strftime('%m-%d %H:%M')} 起 "
                        f"{delay} 分钟内没有可转发的资源）")
@@ -845,6 +866,11 @@ class Watcher:
                 self.on_reconcile(checked)
             except Exception as exc:  # 回调失败不能影响对账本身
                 self.alarm(f"对账后置任务异常：{exc}")
+        if checked and self.on_reconcile_report is not None:
+            try:
+                self.on_reconcile_report(rows)
+            except Exception as exc:  # 通知回调同样不能影响对账
+                self.alarm(f"对账通知异常：{exc}")
         return alerts
 
 
@@ -985,35 +1011,33 @@ class WatchService:
 # --------------------------------------------------------------------------- #
 def format_report(ledger: WatchLedger, date: str,
                   windows: list[str] | None = None) -> str:
-    """把某天的命中/拦截打成人类可读的报告（--watch-report）。"""
+    """把某天的采集明细打成人类可读的报告（--watch-report）。拦截不入账，不再出现。"""
     day = datetime.fromisoformat(date)
     start = day.replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
     rows = ledger.hits_between(start, end)
     lines: list[str] = []
-    ok = blocked = 0
+    ok = bad = 0
     for r in rows:
         ts = str(r["created_at"])[11:19]
         size = t.human(r["file_size"]) if r["file_size"] else "——"
         album = f"album:{r['album_id']}" if r["album_id"] else "——"
-        if r["status"] in (STATUS_PENDING, STATUS_FORWARDED, STATUS_DRY_RUN):
+        if r["status"] in HIT_STATUSES:
             ok += 1
             note = {"forwarded": "【已转发到收藏】",
                     "pending": "【待转发】",
                     "dry_run": "【转发到收藏】(dry-run 未执行)"}[r["status"]]
         else:
-            blocked += 1
+            bad += 1
             note = {
-                BLOCK_SENDER: "【闸门②拒绝：非白名单发送者】",
-                BLOCK_KIND: "【闸门③拒绝：非资源类型】",
-                BLOCK_EMPTY: "【闸门④拒绝：无媒体文件】",
                 STATUS_MISSED: "【已撤回且未转发成功】",
                 STATUS_FAILED: "【转发失败】",
             }.get(r["status"], f"【{r['status']}】")
+        name = r["file_name"] or "——"
         lines.append(f"{ts}  user:{r['sender_id'] or '?'}  "
-                     f"{r['kind'] or '——':8s} {size:>8s}  {album:14s}  {note}")
+                     f"{r['kind'] or '——':8s} {size:>8s}  {album:14s}  {name}  {note}")
     lines.append("")
-    lines.append(f"合计：命中 {ok} 条 / 拦截 {blocked} 条")
+    lines.append(f"合计：命中 {ok} 条 / 异常 {bad} 条")
     return "\n".join(lines)
 
 

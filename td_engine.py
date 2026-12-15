@@ -46,7 +46,7 @@ _RE_RETRY_AFTER = re.compile(r"retry after (\d+)", re.IGNORECASE)
 # 避免文件在缓存里已完整（不会再推 updateFile）或网络静默卡死时永久等待。
 # 下载页可热调整（见 set_stall_timeout）：download_file 的 while 每轮重新读全局，
 # 改动对进行中的文件最迟下一个轮询周期（<=0.5s）生效，无需重启服务。
-STALL_TIMEOUT_DEFAULT = 300.0
+STALL_TIMEOUT_DEFAULT = 60.0
 STALL_TIMEOUT = STALL_TIMEOUT_DEFAULT
 STALL_MIN = 10.0    # 下限：再短容易把慢速大文件误判成停滞
 STALL_MAX = 3600.0  # 上限：一小时，避免真正卡死后长期不重试

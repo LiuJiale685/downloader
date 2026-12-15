@@ -567,7 +567,7 @@ async function startJob(incremental=false){
   if(dl.kinds.size===0){ toast("请选择至少一种类型"); return; }
   dl.selectedTaskId=null;  // 开新任务就回到实时视图
   dl.lastKey=""; dl.page=1;
-  let conc=parseInt($("concurrency").value); if(!conc||conc<1)conc=4; if(conc>16)conc=16; $("concurrency").value=conc;
+  let conc=parseInt($("concurrency").value); if(!conc||conc<1)conc=2; if(conc>16)conc=16; $("concurrency").value=conc;
   // 与并发数一样随任务提交，写入任务快照；失败参数先持久化到 config 作为新任务默认值
   const dp=await saveDownloadParams(true);
   const body={ since:incremental?null:(since||null), until:incremental?null:(until||null),
@@ -732,8 +732,8 @@ async function loadDownloadParams(){
 }
 function readDownloadParamsFromUI(){
   let stall=parseInt($("stallTimeout").value), tries=parseInt($("maxAttempts").value);
-  if(!stall)stall=300; if(stall<10)stall=10; if(stall>3600)stall=3600;
-  if(!tries)tries=3; if(tries<1)tries=1; if(tries>10)tries=10;
+  if(!stall)stall=60; if(stall<10)stall=10; if(stall>3600)stall=3600;
+  if(!tries)tries=2; if(tries<1)tries=1; if(tries>10)tries=10;
   $("stallTimeout").value=stall; $("maxAttempts").value=tries;
   return {stall_timeout:stall, max_attempts:tries};
 }

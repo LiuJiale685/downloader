@@ -116,6 +116,104 @@ def _open_watch_ledger() -> watch_mod.WatchLedger | None:
     return watch_mod.WatchLedger(WATCH_LEDGER_PATH)
 
 
+# --------------------------------------------------------------------------- #
+# 采集对账判重：一条采集命中是否「库里已存在」。
+# 口径与下载判重一致——A 库 files 里已有同 remote_unique_id（兜底同名同大小）即算重复。
+# --------------------------------------------------------------------------- #
+def _chunks(seq: list, size: int = 400):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _library_dup_lookup(unique_ids, name_sizes) -> tuple[set[str], set[tuple[str, int]]]:
+    """在 A 库里查这些内容身份是否已存在；返回 (已存在的 unique_id 集合, 同名同大小集合)。"""
+    uids = {u for u in unique_ids if u}
+    pairs = {(str(n), int(s or 0)) for n, s in name_sizes if n}
+    found_uid: set[str] = set()
+    found_pair: set[tuple[str, int]] = set()
+    if not uids and not pairs:
+        return found_uid, found_pair
+    for lib in t.load_libraries()[0] or []:
+        db_path = t.library_index_db_path(lib)
+        if not db_path.exists():
+            continue
+        try:
+            conn = t.open_a_db(db_path)
+        except Exception:
+            continue
+        conn.row_factory = sqlite3.Row
+        try:
+            has_uid = any(r[1] == "remote_unique_id"
+                          for r in conn.execute("PRAGMA table_info(files)"))
+            if has_uid and uids:
+                for chunk in _chunks(sorted(uids)):
+                    q = ",".join("?" * len(chunk))
+                    for row in conn.execute(
+                            f"SELECT remote_unique_id FROM files"
+                            f" WHERE remote_unique_id IN ({q})", chunk):
+                        found_uid.add(row[0])
+            if pairs:
+                for chunk in _chunks(sorted({n for n, _ in pairs})):
+                    q = ",".join("?" * len(chunk))
+                    for row in conn.execute(
+                            f"SELECT name, size FROM files WHERE name IN ({q})", chunk):
+                        key = (str(row[0] or ""), int(row[1] or 0))
+                        if key in pairs:
+                            found_pair.add(key)
+        except sqlite3.DatabaseError:
+            pass
+        finally:
+            conn.close()
+    return found_uid, found_pair
+
+
+def _hit_is_duplicate(hit: dict, found_uid: set[str],
+                      found_pair: set[tuple[str, int]]) -> bool:
+    """单条采集命中是否命中了库里已有内容（先按内容身份，再兜底同名同大小）。"""
+    uid = hit.get("unique_id")
+    if uid and uid in found_uid:
+        return True
+    name = hit.get("file_name")
+    return bool(name) and (str(name), int(hit.get("file_size") or 0)) in found_pair
+
+
+def _lookup_hits_dups(hits: list[dict]) -> tuple[set[str], set[tuple[str, int]]]:
+    return _library_dup_lookup(
+        [h.get("unique_id") for h in hits],
+        [(h.get("file_name"), h.get("file_size")) for h in hits])
+
+
+# 判重结果短缓存：采集页每 5 秒轮询一次，避免每次重扫整库。
+_DUP_CACHE: dict[str, tuple[float, set, set]] = {}
+_DUP_TTL_S = 15
+
+
+def _lookup_hits_dups_cached(hits: list[dict]) -> tuple[set[str], set[tuple[str, int]]]:
+    uids = sorted({h.get("unique_id") for h in hits if h.get("unique_id")})
+    names = sorted({str(h.get("file_name")) for h in hits if h.get("file_name")})
+    key = f"{len(uids)}|{hash(tuple(uids))}|{len(names)}|{hash(tuple(names))}"
+    now = time.time()
+    hit = _DUP_CACHE.get(key)
+    if hit and now - hit[0] < _DUP_TTL_S:
+        return hit[1], hit[2]
+    uid_set, pair_set = _lookup_hits_dups(hits)
+    _DUP_CACHE.clear()
+    _DUP_CACHE[key] = (now, uid_set, pair_set)
+    return uid_set, pair_set
+
+
+def _window_bounds(key: str, delay: int):
+    """对账 key（<date>@<HH:MM>）→ (窗口起点, 终点)；格式异常返回 None。"""
+    date_part, _, label = str(key or "").partition("@")
+    try:
+        hh, mm = (int(x) for x in label.split(":"))
+        start = datetime.fromisoformat(date_part).replace(
+            hour=hh, minute=mm, second=0, microsecond=0)
+    except (TypeError, ValueError):
+        return None
+    return start, start + timedelta(minutes=delay)
+
+
 def _current_window(cfg: dict, now: datetime) -> tuple[str, datetime, datetime] | None:
     """最近一个已开始的发送窗口（label, start, end=start+delay）。"""
     delay = int(cfg.get("reconcile_delay_min") or 30)
@@ -153,6 +251,12 @@ def watch_status() -> dict:
                 wstats = ledger.window_stats(start, end)
             day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
             today_stats = ledger.window_stats(day_start, day_start + timedelta(days=1))
+            # 今日重复：命中里「库里已存在」的条数（按内容身份判重）
+            today_hits = [dict(r) for r in
+                          ledger.hits_between(day_start, day_start + timedelta(days=1))]
+            found_uid, found_pair = _lookup_hits_dups_cached(today_hits)
+            today_stats["duplicates"] = sum(
+                1 for h in today_hits if _hit_is_duplicate(h, found_uid, found_pair))
             last_hit = ledger.last_hit()
             mtime = WATCH_LEDGER_PATH.stat().st_mtime
             ledger_info["updated_ago_s"] = int(now.timestamp() - mtime)
@@ -205,13 +309,67 @@ def watch_history(date: str | None, limit: int, days: int = 30) -> dict:
         now = datetime.now()
         end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         start = end - timedelta(days=max(1, days))
+        # 对账记录带上该窗口的「命中 N 个 / 重复 M 个」，供下钻
+        delay = int(cfg.get("reconcile_delay_min") or 30)
+        rec = ledger.reconcile_status()
+        windows = {row.get("key"): _window_bounds(row.get("key"), delay) for row in rec}
+        all_hits: list[dict] = []
+        for b in windows.values():
+            if b:
+                all_hits.extend(dict(r) for r in ledger.hits_between(b[0], b[1]))
+        found_uid, found_pair = _lookup_hits_dups_cached(all_hits)
+        for row in rec:
+            b = windows.get(row.get("key"))
+            if not b:
+                row["hits"] = row["duplicates"] = None
+                continue
+            hits = [dict(r) for r in ledger.hits_between(b[0], b[1])]
+            row["hits"] = len(hits)
+            row["duplicates"] = sum(
+                1 for h in hits if _hit_is_duplicate(h, found_uid, found_pair))
         return {
             "exists": True,
             "days": ledger.aggregate_days(start, end),
             "hits": ledger.recent_hits(limit=limit, date=date or None),
-            "reconcile": ledger.reconcile_status(),
+            "reconcile": rec,
             "windows": list(cfg.get("windows") or []),
         }
+    finally:
+        ledger.close()
+
+
+def watch_reconcile_detail(key: str) -> dict:
+    """单个对账窗口的下钻：命中文件清单，并标出哪些「库里已存在（重复）」。"""
+    cfg = _watch_config()
+    delay = int(cfg.get("reconcile_delay_min") or 30)
+    b = _window_bounds(key, delay)
+    if not b:
+        return {"ok": False, "error": "对账窗口格式不正确"}
+    ledger = _open_watch_ledger()
+    if ledger is None:
+        return {"ok": False, "error": "台账不存在"}
+    try:
+        hits = [dict(r) for r in ledger.hits_between(b[0], b[1])]
+        found_uid, found_pair = _lookup_hits_dups_cached(hits)
+        files = []
+        dup_count = 0
+        for h in hits:
+            dup = _hit_is_duplicate(h, found_uid, found_pair)
+            dup_count += 1 if dup else 0
+            files.append({
+                "msg_id": h.get("source_msg_id"),
+                "file_name": h.get("file_name"),
+                "unique_id": h.get("unique_id"),
+                "kind": h.get("kind"),
+                "size": h.get("file_size"),
+                "status": h.get("status"),
+                "created_at": h.get("created_at"),
+                "duplicate": dup,
+            })
+        return {"ok": True, "key": key,
+                "start": b[0].isoformat(timespec="seconds"),
+                "end": b[1].isoformat(timespec="seconds"),
+                "hits": len(files), "duplicates": dup_count, "files": files}
     finally:
         ledger.close()
 
@@ -374,7 +532,8 @@ def start_watch_listener() -> None:
         svc = watch_mod.WatchService(
             engine, cfg, ledger, out_dir=BASE_DIR / "downloads",
             on_alarm=lambda msg: print(f"  [采集告警] {msg}"),
-            on_reconcile=_incremental_tick)
+            on_reconcile=_incremental_tick,
+            on_reconcile_report=_notify_reconcile)
         svc.start()
     except Exception as exc:  # 配置/凭据/网络/锁冲突都在这里落成可见状态
         WATCH_ERROR = str(exc)
@@ -408,6 +567,33 @@ def stop_watch_listener() -> None:
             ledger.close()
         except Exception:
             pass
+
+
+def _notify_reconcile(rows: list[dict]) -> None:
+    """对账窗口结束后发钉钉通知：命中 xx 个，重复 yy 个（静默时段内不发）。
+
+    重复数要扫库判重，放到通知的后台线程里算，避免拖慢监听线程的对账节奏。
+    """
+    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+    if not notify_mod.reconcile_enabled(cfg):
+        return
+    ledger = WATCH_LEDGER
+
+    def prepare(items: list[dict]) -> None:
+        if ledger is None:
+            return
+        for row in items:
+            try:
+                hits = [dict(r) for r in ledger.hits_between(row["start"], row["end"])]
+            except Exception:
+                continue
+            if not hits:
+                continue
+            found_uid, found_pair = _lookup_hits_dups(hits)
+            row["duplicates"] = sum(
+                1 for h in hits if _hit_is_duplicate(h, found_uid, found_pair))
+
+    notify_mod.send_reconcile_async(cfg, rows, prepare)
 
 
 # --------------------------------------------------------------------------- #
@@ -453,12 +639,13 @@ def start_notify_scheduler() -> dict:
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not cfg.get("enabled") or not cfg.get("webhook_url"):
         return _notify_snapshot()
-    NOTIFY = notify_mod.NotifyScheduler(
-        cfg, job_provider=JOB.snapshot, watch_cfg_provider=_watch_config)
+    NOTIFY = notify_mod.NotifyScheduler(cfg, job_provider=JOB.snapshot)
     NOTIFY.start()
-    print(f"  钉钉通知：{cfg['hourly_from']}:00–{cfg['hourly_to']}:00 每小时整点，"
-          f"{cfg['morning_hour']}:00 早间总结，"
-          f"任务完成通知{'开启' if cfg.get('on_job_done') else '关闭'}")
+    print(f"  钉钉通知：每 {cfg['hourly_interval_h']} 小时"
+          f"{'（有任务/新增才发）' if cfg.get('hourly_only_when_active') else ''}，"
+          f"静默 {cfg['quiet_start']}–{cfg['quiet_end']}，"
+          f"任务完成通知{'开启' if cfg.get('on_job_done') else '关闭'}，"
+          f"采集对账通知{'开启' if cfg.get('on_reconcile') else '关闭'}")
     return _notify_snapshot()
 
 
@@ -970,6 +1157,7 @@ def _task_event(task_id: str | None, name: str, payload: dict) -> None:
             stats["retry_rounds"] = payload.get("retry_rounds", 0)
             stats["recovered"] = payload.get("recovered", 0)
             stats["blacklisted"] = payload.get("blacklisted", 0)
+            stats["deduped"] = payload.get("deduped", 0)
             task["message"] = _summary_message(payload)
             force = True
         if force or time.monotonic() - (task.get("_last_write") or 0.0) >= TASK_WRITE_INTERVAL:
@@ -1053,6 +1241,7 @@ def _retry_event(parent_id: str, retry_id: str, name: str, payload: dict) -> Non
             stats["retry_rounds"] = payload.get("retry_rounds", 0)
             stats["recovered"] = payload.get("recovered", 0)
             stats["blacklisted"] = payload.get("blacklisted", 0)
+            stats["deduped"] = payload.get("deduped", 0)
             retry["message"] = _summary_message(payload)
             force = True
         elif name in ("retry_queue", "retry_wait", "retry_round"):
@@ -1093,7 +1282,8 @@ def _notify_job_done(task: dict | None, summary: dict | None = None,
     if not payload:  # 异常结束/被强制收尾：没有 summary 事件，用任务记录里的统计兜底
         stats = (task or {}).get("stats") or {}
         payload = {"failed": stats.get("failed", 0), "downloaded": stats.get("downloaded", 0),
-                   "skipped": stats.get("skipped", 0), "indexed": stats.get("indexed", 0),
+                   "skipped": stats.get("skipped", 0), "deduped": stats.get("deduped", 0),
+                   "indexed": stats.get("indexed", 0),
                    "untagged": stats.get("untagged", 0),
                    "too_large": stats.get("too_large", 0),
                    "cancelled": stats.get("cancelled", 0),
@@ -1658,6 +1848,10 @@ class Handler(BaseHTTPRequestHandler):
                 limit = 200
             date = query.get("date", [""])[0] or None
             self.send_json({"ok": True, **watch_history(date, limit)})
+            return
+        if path == "/api/watch/reconcile":
+            key = query.get("key", [""])[0]
+            self.send_json({"ok": True, **watch_reconcile_detail(key)})
             return
         if path == "/api/cleanup/candidates":
             include_fwd = query.get("include_forwarded", [""])[0] in ("1", "true", "yes")

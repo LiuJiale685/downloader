@@ -1,25 +1,24 @@
 /* 采集页（watch.html 专属）
  * 依赖 app.js 的 $ / fmtSize / fmtDate / escapeHtml / toast / renderSidebarLive / startPolling。
  *
- * 数据来自三组接口：
- *   GET  /api/watch/status   采集配置 + 当前窗口/今日汇总 + 最近一条命中
- *   GET  /api/watch/history  每日汇总 + 明细（可按日期过滤） + 窗口对账
- *   POST /api/watch/test     只读检测：群信息 + 群内最新一条消息 + 管理员权限
- *   POST /api/watch/config   先检测再保存目标群/管理员，并热重启监听线程
- *   POST /api/watch/restart  仅重启监听线程
+ * 数据来自四组接口：
+ *   GET  /api/watch/status     采集配置 + 当前窗口/今日汇总（命中/重复等） + 最近一条命中
+ *   GET  /api/watch/history    每日汇总 + 明细（可按日期过滤） + 窗口对账（含命中/重复）
+ *   GET  /api/watch/reconcile  单个对账窗口下钻：命中文件清单 + 是否重复
+ *   POST /api/watch/test       只读检测：群信息 + 群内最新一条消息 + 管理员权限
+ *   POST /api/watch/config     先检测再保存目标群/管理员，并热重启监听线程
+ *   POST /api/watch/restart    仅重启监听线程
  * 台账由随 Web 进程同住的监听线程写入。
  */
 
-const wv = { filterDate:"", timer:null, filled:false, busy:false };
+const wv = { filterDate:"", timer:null, filled:false, busy:false, recKey:"" };
 
 const W_STATUS_LABEL = {
   pending:"待转发", forwarded:"已转发", dry_run:"已命中（dry-run）",
   failed:"转发失败", missed:"撤回未转",
-  blocked_sender:"拦截·非白名单", blocked_kind:"拦截·非资源", blocked_empty:"拦截·无文件",
 };
 const W_STATUS_CLASS = {
   forwarded:"ok", dry_run:"run", pending:"", failed:"err", missed:"err",
-  blocked_sender:"warn", blocked_kind:"warn", blocked_empty:"warn",
 };
 
 function statusPill(st){
@@ -126,11 +125,11 @@ function renderStatus(d){
   $("todayRow").innerHTML = td
     ? statBits([
         ["命中", `${td.hits || 0}`],
+        ["重复（库里已存在）", `${td.duplicates || 0}`],
         ["体积", fmtSize(td.bytes || 0)],
         ["已转发", `${td.forwarded || 0}`],
         ["失败", `${td.failed || 0}`],
         ["撤回未转", `${td.missed || 0}`],
-        ["拦截", `${(td.blocked_sender||0)+(td.blocked_kind||0)+(td.blocked_empty||0)}`],
       ])
     : `<span class="muted">暂无今日数据</span>`;
 }
@@ -139,7 +138,7 @@ function renderStatus(d){
 function renderDays(days){
   const tb = $("dayRows");
   if(!days || !days.length){
-    tb.innerHTML = `<tr><td colspan="7" class="empty">暂无记录</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="5" class="empty">暂无记录</td></tr>`;
     return;
   }
   tb.innerHTML = days.map(d => {
@@ -150,8 +149,6 @@ function renderDays(days){
       <td>${fmtSize(d.bytes || 0)}</td>
       <td>${d.failed || 0}</td>
       <td>${d.missed || 0}</td>
-      <td>${d.blocked || 0}</td>
-      <td></td>
     </tr>`;
   }).join("");
   tb.querySelectorAll("[data-day]").forEach(a => {
@@ -166,35 +163,85 @@ function renderHits(hits){
   $("hitCount").textContent = `${(hits || []).length} 条`;
   const tb = $("hitRows");
   if(!hits || !hits.length){
-    tb.innerHTML = `<tr><td colspan="7" class="empty">暂无记录</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="5" class="empty">暂无记录</td></tr>`;
     return;
   }
   tb.innerHTML = hits.map(h => `<tr>
     <td class="mono">${escapeHtml(fmtDate(h.created_at))}</td>
-    <td class="mono">${escapeHtml(h.sender_id == null ? "—" : String(h.sender_id))}</td>
     <td>${escapeHtml(h.kind || "—")}</td>
     <td>${h.file_size ? fmtSize(h.file_size) : "—"}</td>
-    <td class="mono">${h.album_id ? escapeHtml(String(h.album_id)) : "—"}</td>
+    <td title="${escapeHtml(h.file_name || "")}">${escapeHtml(h.file_name || "—")}</td>
     <td>${statusPill(h.status)}</td>
-    <td class="muted" style="font-size:12px">${escapeHtml(h.reason || "")}</td>
   </tr>`).join("");
 }
 
 function renderReconcile(rows){
   const tb = $("recRows");
   if(!rows || !rows.length){
-    tb.innerHTML = `<tr><td colspan="3" class="empty">暂无对账记录</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="4" class="empty">暂无对账记录</td></tr>`;
     return;
   }
   tb.innerHTML = rows.map(r => {
     const zero = /^zero/.test(r.result || "");
-    return `<tr>
+    const on = wv.recKey === r.key ? " style=\"background:var(--panel-2)\"" : "";
+    const stat = (r.hits == null)
+      ? `<span class="muted">—</span>`
+      : `<a href="#" data-rec="${escapeHtml(r.key)}" style="color:var(--accent);text-decoration:none">命中 ${r.hits} 个 · 重复 ${r.duplicates || 0} 个</a>`;
+    return `<tr${on}>
       <td class="mono">${escapeHtml(r.key || "—")}</td>
       <td class="mono">${escapeHtml(fmtDate(r.checked_at))}</td>
+      <td>${stat}</td>
       <td>${zero ? `<span class="pill err">零命中（告警）</span>`
                  : `<span class="pill ok">${escapeHtml(r.result || "ok")}</span>`}</td>
     </tr>`;
   }).join("");
+  tb.querySelectorAll("[data-rec]").forEach(a => {
+    a.onclick = ev => {
+      ev.preventDefault();
+      openRecDetail(a.dataset.rec);
+    };
+  });
+}
+
+/* ===================== 对账下钻 ===================== */
+async function openRecDetail(key){
+  if(!key) return;
+  wv.recKey = key;
+  const card = $("recDetailCard");
+  card.style.display = "";
+  $("recDetailKey").textContent = key;
+  $("recDetailStat").textContent = "加载中…";
+  $("recDetailRows").innerHTML = `<tr><td colspan="6" class="empty">加载中…</td></tr>`;
+  try{
+    const r = await fetch(`/api/watch/reconcile?key=${encodeURIComponent(key)}`).then(x => x.json());
+    if(!r.ok){
+      $("recDetailStat").textContent = r.error || "读取失败";
+      $("recDetailRows").innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(r.error || "读取失败")}</td></tr>`;
+      return;
+    }
+    $("recDetailStat").textContent = `该窗口命中 ${r.hits} 个文件，其中 ${r.duplicates} 个库里已存在`;
+    const files = r.files || [];
+    if(!files.length){
+      $("recDetailRows").innerHTML = `<tr><td colspan="6" class="empty">该窗口没有命中文件</td></tr>`;
+      return;
+    }
+    $("recDetailRows").innerHTML = files.map(f => `<tr>
+      <td class="mono">${escapeHtml(fmtDate(f.created_at))}</td>
+      <td class="mono">${escapeHtml(String(f.msg_id == null ? "—" : f.msg_id))}</td>
+      <td>${escapeHtml(f.kind || "—")}</td>
+      <td>${f.size ? fmtSize(f.size) : "—"}</td>
+      <td title="${escapeHtml(f.file_name || "")}">${escapeHtml(f.file_name || "—")}</td>
+      <td>${f.duplicate ? `<span class="pill warn">重复</span>` : `<span class="pill ok">新增</span>`}</td>
+    </tr>`).join("");
+  }catch(e){
+    $("recDetailStat").textContent = "网络错误";
+    $("recDetailRows").innerHTML = `<tr><td colspan="6" class="empty">读取失败</td></tr>`;
+  }
+}
+
+function closeRecDetail(){
+  wv.recKey = "";
+  $("recDetailCard").style.display = "none";
 }
 
 /* ===================== 目标群与管理员 ===================== */
@@ -435,7 +482,7 @@ async function loadHistory(){
     renderHits(d.hits || []);
     renderReconcile(d.reconcile || []);
     if(!d.exists){
-      $("dayRows").innerHTML = `<tr><td colspan="7" class="empty">尚无台账：监听启动后采到第一条记录才会有数据</td></tr>`;
+      $("dayRows").innerHTML = `<tr><td colspan="5" class="empty">尚无台账：监听启动后采到第一条记录才会有数据</td></tr>`;
     }
   }catch(e){ /* 静默 */ }
 }
@@ -452,6 +499,7 @@ function init(){
   $("btnRefresh").onclick = () => { reload(); toast("已刷新", 1200); };
   $("filterDate").onchange = () => setFilter($("filterDate").value);
   $("btnClearDate").onclick = () => setFilter("");
+  $("btnRecDetailClose").onclick = closeRecDetail;
   // 目标群与管理员：搜索 / 检测 / 保存并应用 / 重启监听
   $("btnWatchSearch").onclick = searchChats;
   $("btnWatchTest").onclick = testAccess;

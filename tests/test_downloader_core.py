@@ -1534,8 +1534,8 @@ class DownloadParamsTest(unittest.TestCase):
 
     def test_defaults_when_empty(self):
         p = t.normalize_download_params(base={})
-        self.assertEqual(p["stall_timeout"], 300.0)
-        self.assertEqual(p["max_attempts"], 3)
+        self.assertEqual(p["stall_timeout"], 60.0)
+        self.assertEqual(p["max_attempts"], 2)
 
     def test_clamps_out_of_range(self):
         hi = t.normalize_download_params(99999, 99, base={})
@@ -1549,7 +1549,7 @@ class DownloadParamsTest(unittest.TestCase):
         # stall 非法回退默认；max_attempts 未传则沿用 base（config）里的值
         p = t.normalize_download_params("abc", None,
                                         base={"download": {"max_attempts": 5}})
-        self.assertEqual(p["stall_timeout"], 300.0)
+        self.assertEqual(p["stall_timeout"], 60.0)
         self.assertEqual(p["max_attempts"], 5)
 
     def test_apply_updates_runtime(self):

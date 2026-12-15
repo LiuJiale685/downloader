@@ -68,13 +68,13 @@
           <div id="proxyNow" class="muted" style="font-size:11.5px;margin-top:4px">当前：—</div>
         </div>
         <div class="field"><label for="concurrency">并行下载数</label>
-          <input type="number" id="concurrency" min="1" max="16" step="1" value="4"
-            title="同时下载的文件数，默认 4，范围 1~16；下载过程中修改会立即生效，过高可能触发 Telegram 限流"></div>
+          <input type="number" id="concurrency" min="1" max="16" step="1" value="2"
+            title="同时下载的文件数，默认 2，范围 1~16；下载过程中修改会立即生效，过高可能触发 Telegram 限流"></div>
         <div class="field"><label for="stallTimeout">停滞判定（秒）</label>
-          <input type="number" id="stallTimeout" min="10" max="3600" step="10" value="300"
+          <input type="number" id="stallTimeout" min="10" max="3600" step="10" value="60"
             title="连续这么久没有任何下载进度就判定停滞并重试；随任务保存，运行中修改立即生效并写回任务快照"></div>
         <div class="field"><label for="maxAttempts">单文件尝试次数</label>
-          <input type="number" id="maxAttempts" min="1" max="10" step="1" value="3"
+          <input type="number" id="maxAttempts" min="1" max="10" step="1" value="2"
             title="单个文件首轮最多尝试几次，限流等待不计入；随任务保存，运行中修改立即生效并写回任务快照"></div>
         <div class="field"><label for="failAction">失败处理</label>
           <select id="failAction"

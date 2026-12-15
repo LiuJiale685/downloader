@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""钉钉通知：白天每小时下载进度，早上总结夜间下载 + 采集窗口情况，
-以及每个下载任务结束时的一条「任务完成」通知。
+"""钉钉通知：小时下载进度、任务完成、采集对账三条线。
 
 挂在 server.py 的常驻线程里跑（与采集监听、增量扫描同进程），配置在 config.json
-的 notify 段；晚上按 hourly_to 之后到次日 hourly_from 之前不发小时通知。
-配置可在「通知」页面（/notify.html）里改，保存后热重启调度线程。
+的 notify 段。优先级约定：
+  ① 「发送测试消息」最高，任何时候都能发，不受静默时段约束；
+  ② 静默时段（如 20:00–07:00，支持跨零点）优先级次之，其余所有通知都服从此配置；
+  ③ 小时进度通知只在有活动（任务在跑或有新增内容）时发，间隔可配；
+  ④ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
+  ⑤ 每个采集对账窗口发一条对账通知（命中 / 重复）。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
-- 时段按本地时区，取每个 sha256 最早入库时间（indexed_at）判断落在哪个窗口；
-- 采集情况来自 watch 台账（downloads/watch.sqlite），每个窗口取
-  [窗口起点, 窗口起点 + reconcile_delay_min]，与对账口径一致。
+- 时段按本地时区，取每个 sha256 最早入库时间（indexed_at）判断落在哪个窗口。
 
 手动验证：
-    python notify.py --hourly --dry-run     # 只打印小时通知
-    python notify.py --morning --dry-run    # 只打印早间总结
-    python notify.py --hourly --send        # 真发一条
+    python notify.py --dry-run     # 只打印小时通知
+    python notify.py --send        # 真发一条
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import tg_saver as t
-import watch as watch_mod
 
 try:
     import requests
@@ -59,12 +58,15 @@ DEFAULTS = {
     "secret": "",
     "at_mobiles": [],
     "at_all": False,
-    "hourly_from": 8,      # 每小时通知的起止整点（含），其余时段不打扰
-    "hourly_to": 21,
-    "morning_hour": 7,     # 早上总结的整点
-    "slack_min": 5,        # 整点后多少分钟内仍补发（服务重启/短抖动）
-    "on_job_done": True,   # 每个下载任务结束时另发一条通知
-    "state_path": "",      # 已发记录，缺省 downloads/notify_state.json
+    # 静默时段（支持跨零点，如 20:00–07:00）：期间除「发送测试消息」外一律不发
+    "quiet_start": "20:00",
+    "quiet_end": "07:00",
+    "hourly_interval_h": 1,           # 小时进度通知的间隔（小时）
+    "hourly_only_when_active": True,  # 只在有任务或有新增内容时发小时通知
+    "slack_min": 5,                   # 整点后多少分钟内仍补发（服务重启/短抖动）
+    "on_job_done": True,              # 每个下载任务结束时发一条完成通知
+    "on_reconcile": True,             # 每个采集对账窗口发一条「命中/重复」通知
+    "state_path": "",                 # 已发记录，缺省 downloads/notify_state.json
 }
 
 KIND_ORDER = ("video", "photo", "animation", "document", "audio", "voice",
@@ -73,7 +75,33 @@ KIND_LABELS = {"video": "视频", "photo": "图片", "animation": "动图",
                "document": "文档", "audio": "音频", "voice": "语音",
                "sticker": "贴纸", "text": "文本"}
 
-WATCH_LEDGER_PATH = t.BASE_DIR / "downloads" / "watch.sqlite"
+
+def _parse_hhmm(value, default: str) -> str:
+    """把 'HH:MM' 规范成 'HH:MM'；非法值静默回退默认。"""
+    try:
+        hh, mm = (int(x) for x in str(value).strip().split(":"))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def _minutes_of(value: str) -> int:
+    hh, mm = (int(x) for x in str(value).split(":"))
+    return hh * 60 + mm
+
+
+def in_quiet_hours(cfg: dict, now: datetime) -> bool:
+    """now 是否落在静默时段内；起止相同表示不设静默。"""
+    start = _minutes_of(cfg.get("quiet_start") or DEFAULTS["quiet_start"])
+    end = _minutes_of(cfg.get("quiet_end") or DEFAULTS["quiet_end"])
+    if start == end:
+        return False
+    cur = now.hour * 60 + now.minute
+    if start < end:
+        return start <= cur < end
+    return cur >= start or cur < end  # 跨零点，如 20:00–07:00
 
 
 def normalize_config(raw: dict | None) -> dict:
@@ -85,20 +113,21 @@ def normalize_config(raw: dict | None) -> dict:
     mobiles = cfg.get("at_mobiles") or []
     cfg["at_mobiles"] = [str(x) for x in mobiles] if isinstance(mobiles, list) else []
     cfg["at_all"] = bool(cfg.get("at_all"))
-    for key in ("hourly_from", "hourly_to", "morning_hour"):
-        try:
-            cfg[key] = min(max(int(cfg.get(key)), 0), 23)
-        except (TypeError, ValueError):
-            cfg[key] = DEFAULTS[key]
+    cfg["quiet_start"] = _parse_hhmm(cfg.get("quiet_start"), DEFAULTS["quiet_start"])
+    cfg["quiet_end"] = _parse_hhmm(cfg.get("quiet_end"), DEFAULTS["quiet_end"])
+    try:
+        cfg["hourly_interval_h"] = min(max(int(cfg.get("hourly_interval_h")), 1), 24)
+    except (TypeError, ValueError):
+        cfg["hourly_interval_h"] = DEFAULTS["hourly_interval_h"]
+    cfg["hourly_only_when_active"] = bool(cfg.get("hourly_only_when_active", True))
     try:
         cfg["slack_min"] = min(max(int(cfg.get("slack_min")), 1), 30)
     except (TypeError, ValueError):
         cfg["slack_min"] = DEFAULTS["slack_min"]
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["on_job_done"] = bool(cfg.get("on_job_done", True))
+    cfg["on_reconcile"] = bool(cfg.get("on_reconcile", True))
     cfg["state_path"] = str(cfg.get("state_path") or "").strip()
-    if cfg["hourly_from"] > cfg["hourly_to"]:
-        cfg["hourly_from"], cfg["hourly_to"] = cfg["hourly_to"], cfg["hourly_from"]
     return cfg
 
 
@@ -273,17 +302,18 @@ def _job_lines(job: dict | None) -> list[str]:
     return lines
 
 
-def build_hourly(now: datetime, stats: dict, job: dict | None) -> tuple[str, str]:
-    """小时通知：总体进度 + 最近一小时新增 + 当前任务。"""
+def build_hourly(now: datetime, stats: dict, job: dict | None,
+                 window_start: datetime | None = None) -> tuple[str, str]:
+    """小时通知：总体进度 + 本间隔内新增 + 当前任务。"""
+    window_start = window_start or (now - timedelta(hours=1))
     title = f"下载进度 {now:%m-%d %H:%M}"
     total = stats["total"]
     recent = stats["recent"]
-    hour_start = now - timedelta(hours=1)
     lines = [f"### {title}", "", "**总体**", f"- 内容 {_fmt_volume(total)}"]
     kind_text = _kind_line(total["kinds"])
     if kind_text:
         lines.append(f"- {kind_text}")
-    lines += ["", f"**最近一小时（{hour_start:%H:%M}–{now:%H:%M}）**",
+    lines += ["", f"**最近新增（{window_start:%m-%d %H:%M}–{now:%H:%M}）**",
               f"- 新增 {_fmt_volume(recent)}"]
     recent_kinds = _kind_line(recent["kinds"])
     if recent_kinds:
@@ -292,89 +322,30 @@ def build_hourly(now: datetime, stats: dict, job: dict | None) -> tuple[str, str
     return title, "\n".join(lines)
 
 
-def _night_windows(now: datetime, watch_cfg: dict) -> list[tuple[str, datetime, datetime]]:
-    """取过去 12 小时内已发生的采集窗口（早 7 点时正是 19:30/21:00/23:00/00:00/01:00）。"""
-    delay = int(watch_cfg.get("reconcile_delay_min") or 30)
-    out: list[tuple[str, datetime, datetime]] = []
-    for label in watch_cfg.get("windows") or []:
-        try:
-            hh, mm = (int(x) for x in str(label).split(":"))
-        except (TypeError, ValueError):
-            continue
-        start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if start > now:
-            start -= timedelta(days=1)
-        if now - start > timedelta(hours=12):
-            continue
-        out.append((str(label), start, start + timedelta(minutes=delay)))
-    return sorted(out, key=lambda item: item[1])
-
-
-def collect_watch_stats(windows: list[tuple[str, datetime, datetime]]) -> list[dict] | None:
-    """逐窗口统计采集情况；台账不存在返回 None（采集未启用）。"""
-    if not WATCH_LEDGER_PATH.exists():
-        return None
-    ledger = watch_mod.WatchLedger(WATCH_LEDGER_PATH)
-    try:
-        out = []
-        for label, start, end in windows:
-            out.append({"label": label, "start": start,
-                        "stats": ledger.window_stats(start, end)})
-        return out
-    except sqlite3.DatabaseError:
-        return None
-    finally:
-        ledger.close()
-
-
-def build_morning(now: datetime, stats: dict, job: dict | None, *,
-                  night_start: datetime, night_end: datetime,
-                  watch_cfg: dict) -> tuple[str, str]:
-    """早间总结：总体 + 夜间下载 + 采集窗口汇总。"""
-    total = stats["total"]
-    night = stats["night"]
-    title = f"夜间总结 {now:%m-%d %H:%M}"
-    lines = [f"### {title}", "", "**总体**", f"- 内容 {_fmt_volume(total)}"]
-    kind_text = _kind_line(total["kinds"])
-    if kind_text:
-        lines.append(f"- {kind_text}")
-    lines += ["", f"**夜间下载（{night_start:%m-%d %H:%M} → {night_end:%m-%d %H:%M}）**",
-              f"- 新增 {_fmt_volume(night)}"]
-    night_kinds = _kind_line(night["kinds"])
-    if night_kinds:
-        lines.append(f"- {night_kinds}")
-    lines += ["", "**当前任务**"] + _job_lines(job)
-
-    windows = _night_windows(now, watch_cfg)
-    if windows:
-        lines += ["", f"**采集（{windows[0][1]:%m-%d %H:%M} → "
-                      f"{windows[-1][2]:%m-%d %H:%M}）**"]
-        collected = collect_watch_stats(windows)
-        if collected is None:
-            lines.append("- 台账不存在（采集未启用或尚未产生记录）")
-        else:
-            agg = {"hits": 0, "forwarded": 0, "failed": 0, "missed": 0}
-            for row in collected:
-                st = row["stats"]
-                agg["hits"] += st["hits"]
-                agg["forwarded"] += st["forwarded"]
-                agg["failed"] += st["failed"]
-                agg["missed"] += st["missed"]
-                detail = f"命中 {st['hits']}，转发 {st['forwarded']}"
-                if st["failed"]:
-                    detail += f"，失败 {st['failed']}"
-                if st["missed"]:
-                    detail += f"，错过 {st['missed']}"
-                lines.append(f"- {row['label']}：{detail}")
-            summary = (f"- 合计 命中 {agg['hits']}，转发 {agg['forwarded']}，"
-                       f"失败 {agg['failed']}，错过 {agg['missed']}")
-            lines += ["", summary]
-    return title, "\n".join(lines)
-
-
 # --------------------------------------------------------------------------- #
-# 任务完成通知（下载任务结束时单独发一条）
+# 任务完成通知（每个下载任务结束时单独发一条）
 # --------------------------------------------------------------------------- #
+def job_counts(summary: dict) -> dict:
+    """把任务 summary 折成「总计 / 跳过 / hash 判重 / 黑名单 / 有效」五个数。
+
+    口径：跳过不包含 hash 判重与黑名单，三者互斥；有效 = 总计 - 跳过 - 判重 - 黑名单。
+    """
+    total = int(summary.get("files") or summary.get("total") or 0)
+    skipped = int(summary.get("skipped") or 0)
+    deduped = int(summary.get("deduped") or 0)
+    blacklisted = int(summary.get("blacklisted") or 0)
+    deduped = min(deduped, skipped)
+    blacklisted = min(blacklisted, skipped - deduped)
+    plain_skip = max(0, skipped - deduped - blacklisted)
+    return {
+        "total": total,
+        "skipped": plain_skip,
+        "deduped": deduped,
+        "blacklisted": blacklisted,
+        "effective": max(0, total - skipped),
+    }
+
+
 def build_job_done(now: datetime, summary: dict, *, library_name: str | None = None,
                    task_name: str | None = None,
                    started_at: str | None = None,
@@ -397,30 +368,89 @@ def build_job_done(now: datetime, summary: dict, *, library_name: str | None = N
     if error:
         lines += ["", "**错误**", f"- {error}"]
 
-    parts = [f"下载 {summary.get('downloaded', 0):,}",
-             f"跳过 {summary.get('skipped', 0):,}"]
-    if summary.get("blacklisted"):
-        parts.append(f"拉黑 {summary['blacklisted']:,}")
-    parts.append(f"失败 {summary.get('failed', 0):,}")
-    if summary.get("too_large"):
-        parts.append(f"超大跳过 {summary['too_large']:,}")
-    if summary.get("cancelled"):
-        parts.append(f"取消 {summary['cancelled']:,}")
-    lines += ["", "**结果**", "- " + " · ".join(parts)]
+    c = job_counts(summary)
+    lines += ["", "**统计**",
+              f"- 总计 {c['total']:,} 个，跳过 {c['skipped']:,} 个，"
+              f"hash 判重 {c['deduped']:,} 个，黑名单 {c['blacklisted']:,} 个",
+              f"- 有效 {c['effective']:,} 个"]
 
-    tail = [f"入库 {summary.get('indexed', 0):,}",
-            f"无标签 {summary.get('untagged', 0):,}"]
-    if summary.get("retry_rounds"):
-        tail.append(f"重试 {summary['retry_rounds']} 轮补回 {summary.get('recovered', 0):,}")
+    parts = [f"下载 {int(summary.get('downloaded', 0)):,}",
+             f"失败 {int(summary.get('failed', 0)):,}"]
+    if summary.get("too_large"):
+        parts.append(f"超大跳过 {int(summary['too_large']):,}")
+    if summary.get("cancelled"):
+        parts.append(f"取消 {int(summary['cancelled']):,}")
     if summary.get("unfinished"):
-        tail.append(f"未处理 {summary['unfinished']:,}")
+        parts.append(f"未处理 {int(summary['unfinished']):,}")
+    lines += ["", "**明细**", "- " + " · ".join(parts)]
+
+    tail = [f"入库 {int(summary.get('indexed', 0)):,}",
+            f"无标签 {int(summary.get('untagged', 0)):,}"]
+    if summary.get("retry_rounds"):
+        tail.append(f"重试 {summary['retry_rounds']} 轮补回 "
+                    f"{int(summary.get('recovered', 0)):,}")
     lines.append("- " + " · ".join(tail))
     return title, "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- #
+# 采集对账通知（每个窗口一条：命中 / 重复）
+# --------------------------------------------------------------------------- #
+def build_reconcile(now: datetime, rows: list[dict]) -> tuple[str, str]:
+    """rows 每项：{label, hits, duplicates, failed, missed}（已按窗口顺序排好）。"""
+    title = f"采集对账 {now:%m-%d %H:%M}"
+    hits = sum(int(r.get("hits") or 0) for r in rows)
+    dups = sum(int(r.get("duplicates") or 0) for r in rows)
+    lines = [f"### {title}", "", f"- 命中 {hits:,} 个，重复 {dups:,} 个"]
+    if len(rows) > 1:
+        lines += ["", "**分窗口**"]
+        for r in rows:
+            detail = (f"{r.get('label') or '?'}：命中 {int(r.get('hits') or 0):,}，"
+                      f"重复 {int(r.get('duplicates') or 0):,}")
+            extra = []
+            if r.get("failed"):
+                extra.append(f"转发失败 {int(r['failed']):,}")
+            if r.get("missed"):
+                extra.append(f"错过 {int(r['missed']):,}")
+            if extra:
+                detail += "，" + "，".join(extra)
+            lines.append(f"- {detail}")
+    else:
+        r = rows[0]
+        extra = []
+        if r.get("failed"):
+            extra.append(f"转发失败 {int(r['failed']):,}")
+        if r.get("missed"):
+            extra.append(f"错过 {int(r['missed']):,}")
+        if extra:
+            lines.append(f"- {r.get('label') or '?'} 窗口：" + "，".join(extra))
+    return title, "\n".join(lines)
+
+
 def job_done_enabled(cfg: dict) -> bool:
-    return bool(cfg.get("enabled") and cfg.get("on_job_done")
-                and cfg.get("webhook_url"))
+    return bool(cfg.get("enabled") and cfg.get("on_job_done") and cfg.get("webhook_url"))
+
+
+def reconcile_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("enabled") and cfg.get("on_reconcile") and cfg.get("webhook_url"))
+
+
+def _bot_of(cfg: dict) -> DingTalkBot:
+    return DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
+                       at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+
+
+def _send_async(name: str, cfg: dict, builder) -> bool:
+    """后台线程发一条通知（不阻塞调用方）；builder 返回 (title, text)。"""
+    def worker() -> None:
+        try:
+            title, text = builder()
+            _bot_of(cfg).send_markdown(title, text)
+        except Exception as exc:  # 通知失败绝不影响主流程
+            logger.warning("%s 发送异常：%s", name, exc)
+
+    threading.Thread(target=worker, daemon=True, name=name).start()
+    return True
 
 
 def send_job_done_async(cfg: dict, summary: dict, *,
@@ -428,44 +458,48 @@ def send_job_done_async(cfg: dict, summary: dict, *,
                         task_name: str | None = None,
                         started_at: str | None = None,
                         error: str | None = None) -> bool:
-    """后台线程发任务完成通知（不阻塞下载收尾）；未启用时直接返回 False。"""
+    """任务完成通知：静默时段内不发（测试消息才不受限）。"""
     if not job_done_enabled(cfg):
         return False
-    bot = DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
-                      at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+    if in_quiet_hours(cfg, datetime.now()):
+        logger.info("静默时段，跳过任务完成通知")
+        return False
+    return _send_async("notify-job-done", cfg, lambda: build_job_done(
+        datetime.now(), summary, library_name=library_name,
+        task_name=task_name, started_at=started_at, error=error))
 
-    def worker() -> None:
-        try:
-            title, text = build_job_done(
-                datetime.now(), summary, library_name=library_name,
-                task_name=task_name, started_at=started_at, error=error)
-            bot.send_markdown(title, text)
-        except Exception as exc:  # 通知失败绝不影响下载线程
-            logger.warning("任务完成通知发送异常：%s", exc)
 
-    threading.Thread(target=worker, daemon=True, name="notify-job-done").start()
-    return True
+def send_reconcile_async(cfg: dict, rows: list[dict], prepare=None) -> bool:
+    """采集对账通知：静默时段内不发。prepare(rows) 在后台线程里补算重复数。"""
+    if not reconcile_enabled(cfg) or not rows:
+        return False
+    if in_quiet_hours(cfg, datetime.now()):
+        logger.info("静默时段，跳过采集对账通知")
+        return False
+
+    def build():
+        if prepare is not None:
+            prepare(rows)
+        return build_reconcile(datetime.now(), rows)
+
+    return _send_async("notify-reconcile", cfg, build)
 
 
 # --------------------------------------------------------------------------- #
 # 定时调度
 # --------------------------------------------------------------------------- #
 class NotifyScheduler:
-    """常驻线程：整点检查是否该发小时通知 / 早间总结，已发记录落盘防重启重复。"""
+    """常驻线程：按间隔发小时进度通知，已发记录落盘防重启重复。"""
 
     TICK_SECONDS = 20
 
-    def __init__(self, cfg: dict, *, job_provider=None, watch_cfg_provider=None,
+    def __init__(self, cfg: dict, *, job_provider=None,
                  clock=datetime.now, bot: DingTalkBot | None = None,
                  state_path: Path | str | None = None) -> None:
         self.cfg = cfg
         self.job_provider = job_provider or (lambda: None)
-        self.watch_cfg_provider = watch_cfg_provider or (
-            lambda: watch_mod.normalize_config(t.load_config().get("watch")))
         self.clock = clock
-        self.bot = bot or DingTalkBot(
-            cfg["webhook_url"], cfg["secret"],
-            at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+        self.bot = bot or _bot_of(cfg)
         self.state_path = Path(state_path or cfg.get("state_path")
                                or (t.BASE_DIR / "downloads" / "notify_state.json"))
         self._sent = self._load_state()
@@ -494,55 +528,71 @@ class NotifyScheduler:
             pass
 
     # -- 调度 ------------------------------------------------------------ #
-    def _due_key(self, now: datetime) -> tuple[str, str] | None:
-        cfg = self.cfg
-        slack = int(cfg.get("slack_min") or 5)
-        if now.minute >= slack:
-            return None
-        if now.hour == int(cfg["morning_hour"]):
-            return "morning", f"{now.date()}@morning"
-        if int(cfg["hourly_from"]) <= now.hour <= int(cfg["hourly_to"]):
-            return "hourly", f"{now.date()}@{now.hour:02d}"
-        return None
+    def _sent_hours(self) -> list[datetime]:
+        """已发过的整点通知时刻列表（key 形如 2026-12-15@09）。"""
+        out: list[datetime] = []
+        for key in self._sent:
+            date_part, _, hh = key.partition("@")
+            if len(hh) != 2 or not hh.isdigit():
+                continue
+            try:
+                out.append(datetime.fromisoformat(date_part).replace(hour=int(hh)))
+            except ValueError:
+                continue
+        return out
 
-    def build(self, kind: str, now: datetime) -> tuple[str, str]:
-        job = self.job_provider()
-        if kind == "morning":
-            night_end = now.replace(minute=0, second=0, microsecond=0)
-            if int(self.cfg["hourly_to"]) >= 23:
-                night_start = night_end.replace(hour=0)  # 白天通知到 23 点，夜间从 0 点算
-            else:
-                night_start = (night_end - timedelta(days=1)).replace(
-                    hour=int(self.cfg["hourly_to"]) + 1)
-            stats = content_snapshot({
-                "total": (None, None),
-                "night": (night_start, night_end),
-            })
-            return build_morning(now, stats, job, night_start=night_start,
-                                 night_end=night_end,
-                                 watch_cfg=self.watch_cfg_provider())
-        stats = content_snapshot({
+    def _due_key(self, now: datetime) -> str | None:
+        """距上一个整点不足 slack 分钟且不在静默时段时，返回本整点的 key。"""
+        cfg = self.cfg
+        if in_quiet_hours(cfg, now):
+            return None
+        if now.minute >= int(cfg.get("slack_min") or 5):
+            return None
+        key = f"{now.date()}@{now.hour:02d}"
+        if key in self._sent:
+            return None
+        history = self._sent_hours()
+        if history:
+            last = max(history)
+            if now - last < timedelta(hours=int(cfg.get("hourly_interval_h") or 1)):
+                return None
+        return key
+
+    def build(self, now: datetime, window_start: datetime,
+              stats: dict | None = None) -> tuple[str, str]:
+        stats = stats or content_snapshot({
             "total": (None, None),
-            "recent": (now - timedelta(hours=1), now),
+            "recent": (window_start, now),
         })
-        return build_hourly(now, stats, job)
+        return build_hourly(now, stats, self.job_provider(), window_start)
 
     def tick(self) -> None:
         """检查一次是否该发；发送成功记入状态文件，失败在 slack 内重试。"""
         now = self.clock()
-        due = self._due_key(now)
-        if due is None:
-            return
-        kind, key = due
-        if key in self._sent:
+        key = self._due_key(now)
+        if key is None:
             return
         # 只保留当天的重试计数，避免长期运行时 dict 无限增长
         today = str(now.date())
         self._fails = {k: v for k, v in self._fails.items() if k.startswith(today)}
         if self._fails.get(key, 0) >= 3:
             return
+        window_start = now - timedelta(hours=int(self.cfg.get("hourly_interval_h") or 1))
         try:
-            title, text = self.build(kind, now)
+            stats = content_snapshot({"total": (None, None),
+                                      "recent": (window_start, now)})
+        except Exception as exc:
+            self.last_error = f"生成通知失败：{exc}"
+            logger.warning(self.last_error)
+            self._fails[key] = self._fails.get(key, 0) + 1
+            return
+        job = self.job_provider()
+        active = bool(job and job.get("status") in ACTIVE_JOB_STATES)
+        if self.cfg.get("hourly_only_when_active", True) and not active:
+            if not stats["recent"]["files"]:
+                return  # 没任务也没新增内容：不打扰（不计已发，下个整点再看）
+        try:
+            title, text = build_hourly(now, stats, job, window_start)
         except Exception as exc:
             self.last_error = f"生成通知失败：{exc}"
             logger.warning(self.last_error)
@@ -595,11 +645,13 @@ def status_payload(cfg: dict | None = None, *, running: bool = False,
             "secret_set": bool(cfg.get("secret")),
             "at_mobiles": list(cfg.get("at_mobiles") or []),
             "at_all": bool(cfg.get("at_all")),
-            "hourly_from": cfg.get("hourly_from"),
-            "hourly_to": cfg.get("hourly_to"),
-            "morning_hour": cfg.get("morning_hour"),
+            "quiet_start": cfg.get("quiet_start"),
+            "quiet_end": cfg.get("quiet_end"),
+            "hourly_interval_h": cfg.get("hourly_interval_h"),
+            "hourly_only_when_active": bool(cfg.get("hourly_only_when_active")),
             "slack_min": cfg.get("slack_min"),
             "on_job_done": bool(cfg.get("on_job_done")),
+            "on_reconcile": bool(cfg.get("on_reconcile")),
         },
         "running": bool(running),
         "last_error": last_error,
@@ -608,23 +660,18 @@ def status_payload(cfg: dict | None = None, *, running: bool = False,
 
 
 def _next_hint(cfg: dict, now: datetime) -> str:
-    """粗略提示下一次定时通知的时间，配置页展示用。"""
+    """粗略提示下一次小时通知的时间，配置页展示用。"""
     if not (cfg.get("enabled") and cfg.get("webhook_url")):
         return "未启用"
-    candidates = []
-    for hour, label in ((int(cfg["morning_hour"]), "早间总结"),):
-        at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-        if at <= now:
-            at += timedelta(days=1)
-        candidates.append((at, label))
-    lo, hi = int(cfg["hourly_from"]), int(cfg["hourly_to"])
-    for hour in range(lo, hi + 1):
-        at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-        if at <= now:
-            at += timedelta(days=1)
-        candidates.append((at, "小时进度"))
-    at, label = min(candidates, key=lambda x: x[0])
-    return f"{at:%m-%d %H:%M} {label}"
+    interval = int(cfg.get("hourly_interval_h") or 1)
+    at = (now + timedelta(minutes=1)).replace(minute=0, second=0, microsecond=0)
+    at += timedelta(hours=interval)
+    for _ in range(48):
+        if not in_quiet_hours(cfg, at):
+            break
+        at += timedelta(hours=interval)
+    note = "（静默时段内不打扰）" if in_quiet_hours(cfg, now) else ""
+    return f"{at:%m-%d %H:%M} 小时进度{note}"
 
 
 def merge_config_patch(body: dict, current: dict | None = None) -> dict:
@@ -649,26 +696,32 @@ def merge_config_patch(body: dict, current: dict | None = None) -> dict:
         section["at_mobiles"] = [str(x) for x in raw] if isinstance(raw, list) else []
     if "at_all" in body:
         section["at_all"] = bool(body["at_all"])
-    for key in ("hourly_from", "hourly_to", "morning_hour", "slack_min"):
+    for key in ("quiet_start", "quiet_end"):
         if key in body:
             section[key] = body[key]
-    if "on_job_done" in body:
-        section["on_job_done"] = bool(body["on_job_done"])
+    for key in ("hourly_interval_h", "slack_min"):
+        if key in body:
+            section[key] = body[key]
+    for key in ("on_job_done", "on_reconcile", "hourly_only_when_active"):
+        if key in body:
+            section[key] = bool(body[key])
     return normalize_config(section)
 
 
 def send_test(cfg: dict) -> bool:
-    """配置页「发送测试消息」：用当前提交的配置真发一条。"""
-    bot = DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
-                      at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
+    """配置页「发送测试消息」：用当前提交的配置真发一条（不受静默时段限制）。"""
+    bot = _bot_of(cfg)
     now = datetime.now()
     title = f"钉钉通知测试 {now:%m-%d %H:%M}"
     text = "\n".join([
         f"### {title}", "",
         "- 通知配置已生效，能收到这条说明 Webhook（及加签密钥）可用。",
-        f"- 小时通知 {cfg['hourly_from']}:00–{cfg['hourly_to']}:00，"
-        f"早间总结 {cfg['morning_hour']}:00。",
-        f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}",
+        "- 测试消息优先级最高，静默时段也会发。",
+        f"- 静默时段 {cfg['quiet_start']}–{cfg['quiet_end']}，期间不发送其他通知。",
+        f"- 小时进度：每 {cfg['hourly_interval_h']} 小时"
+        f"{'，仅有任务/新增时发' if cfg.get('hourly_only_when_active') else ''}。",
+        f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}；"
+        f"采集对账通知：{'开启' if cfg.get('on_reconcile') else '关闭'}",
     ])
     return bot.send_markdown(title, text)
 
@@ -678,9 +731,6 @@ def send_test(cfg: dict) -> bool:
 # --------------------------------------------------------------------------- #
 def main() -> None:
     parser = argparse.ArgumentParser(description="钉钉下载/采集通知（手动验证用）")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--hourly", action="store_true", help="生成小时通知（默认）")
-    group.add_argument("--morning", action="store_true", help="生成早间总结")
     parser.add_argument("--send", action="store_true", help="真实发送（默认只打印）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只打印不发送（默认行为，保留此参数便于脚本显式声明）")
@@ -695,12 +745,14 @@ def main() -> None:
         cfg["secret"] = args.secret
 
     scheduler = NotifyScheduler(cfg)
-    kind = "morning" if args.morning else "hourly"
     now = datetime.now()
-    title, text = scheduler.build(kind, now)
+    window_start = now - timedelta(hours=int(cfg.get("hourly_interval_h") or 1))
+    title, text = scheduler.build(now, window_start)
     print(f"----- {title} -----")
     print(text)
     print("----- END -----")
+    if in_quiet_hours(cfg, now):
+        print("提示：当前处于静默时段，调度线程不会真发这条。", file=sys.stderr)
     if not args.send:
         return
     if not cfg["webhook_url"]:

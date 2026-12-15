@@ -107,7 +107,7 @@ def active_library() -> dict:
     return libs[0]
 
 
-DEFAULT_CONCURRENCY = 4  # 同时下载的文件数（Telegram 限流友好，可配 1~16）
+DEFAULT_CONCURRENCY = 2  # 同时下载的文件数（Telegram 限流友好，可配 1~16）
 DEFAULT_CONNECTIONS = 4  # 下载专用连接数（1~8）：同一连接上的并发流共享单连接速率上限
 MAX_CONNECTIONS = 8
 RETRY_CONCURRENCY = 2  # 失败重试阶段的并发数，比首轮更低，避免持续冲击限流
@@ -116,7 +116,7 @@ THUMB_FINISH_LIMIT = 200  # 下载收尾最多补多少个缩略图，避免收�
 
 # 单文件首轮最多尝试次数（限流等待不消耗次数）。下载页可热调整。
 # fetch() 每轮重新读取该全局值，所以改动对进行中的文件也生效。
-FETCH_MAX_ATTEMPTS_DEFAULT = 3
+FETCH_MAX_ATTEMPTS_DEFAULT = 2
 FETCH_MAX_ATTEMPTS = FETCH_MAX_ATTEMPTS_DEFAULT
 FETCH_ATTEMPTS_MIN = 1
 FETCH_ATTEMPTS_MAX = 10
@@ -1486,9 +1486,11 @@ async def execute_job(
                                         if _clone_as(target, source):
                                             dedup_status = "exists"  # 克隆成功，等同已存在
                                             sha_hint = dup_sha
+                                            info["dedup"] = True  # hash 判重命中，通知单独计数
                                         # 克隆失败（跨卷/占用）落回正常下载
                                     elif branch == "archived":
                                         dedup_status = "archived"  # 内容在归档包，不落库
+                                        info["dedup"] = True  # 归档命中同属 hash 判重
                             if dedup_status == "exists":
                                 info["status"] = "exists"
                                 counter_key = "skipped"
@@ -1891,6 +1893,7 @@ async def execute_job(
         "downloaded": _count("downloaded"),
         "skipped": _count("exists", "skipped", "deleted_remote", "archived", "blacklisted"),
         "blacklisted": _count("blacklisted"),
+        "deduped": sum(1 for f in final_files if f.get("dedup")),
         "failed": _count("failed", "missing"),
         "too_large": _count("too_large"),
         "cancelled": _count("cancelled"),
