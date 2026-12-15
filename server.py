@@ -309,24 +309,16 @@ def watch_history(date: str | None, limit: int, days: int = 30) -> dict:
         now = datetime.now()
         end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         start = end - timedelta(days=max(1, days))
-        # 对账记录带上该窗口的「命中 N 个 / 重复 M 个」，供下钻
+        # 对账列表：命中数现算，重复数读对账时刻的快照（下载前）。
+        # 实时重算会在增量下载入库后变成「全部命中都重复」，历史窗口永久失真。
         delay = int(cfg.get("reconcile_delay_min") or 30)
         rec = ledger.reconcile_status()
-        windows = {row.get("key"): _window_bounds(row.get("key"), delay) for row in rec}
-        all_hits: list[dict] = []
-        for b in windows.values():
-            if b:
-                all_hits.extend(dict(r) for r in ledger.hits_between(b[0], b[1]))
-        found_uid, found_pair = _lookup_hits_dups_cached(all_hits)
         for row in rec:
-            b = windows.get(row.get("key"))
+            b = _window_bounds(row.get("key"), delay)
             if not b:
-                row["hits"] = row["duplicates"] = None
+                row["hits"] = None
                 continue
-            hits = [dict(r) for r in ledger.hits_between(b[0], b[1])]
-            row["hits"] = len(hits)
-            row["duplicates"] = sum(
-                1 for h in hits if _hit_is_duplicate(h, found_uid, found_pair))
+            row["hits"] = ledger.count_hits(b[0], b[1])
         return {
             "exists": True,
             "days": ledger.aggregate_days(start, end),

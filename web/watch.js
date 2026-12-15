@@ -184,9 +184,10 @@ function renderReconcile(rows){
   tb.innerHTML = rows.map(r => {
     const zero = /^zero/.test(r.result || "");
     const on = wv.recKey === r.key ? " style=\"background:var(--panel-2)\"" : "";
+    const dup = (r.duplicates == null) ? "—" : `${r.duplicates} 个`;
     const stat = (r.hits == null)
       ? `<span class="muted">—</span>`
-      : `<a href="#" data-rec="${escapeHtml(r.key)}" style="color:var(--accent);text-decoration:none">命中 ${r.hits} 个 · 重复 ${r.duplicates || 0} 个</a>`;
+      : `<a href="#" data-rec="${escapeHtml(r.key)}" style="color:var(--accent);text-decoration:none">命中 ${r.hits} 个 · 重复 ${dup}</a>`;
     return `<tr${on}>
       <td class="mono">${escapeHtml(r.key || "—")}</td>
       <td class="mono">${escapeHtml(fmtDate(r.checked_at))}</td>
