@@ -570,30 +570,28 @@ def stop_watch_listener() -> None:
 
 
 def _notify_reconcile(rows: list[dict]) -> None:
-    """对账窗口结束后发钉钉通知：命中 xx 个，重复 yy 个（静默时段内不发）。
+    """对账回调：先补算「重复」，再发钉钉通知（静默时段内不发）。
 
-    重复数要扫库判重，放到通知的后台线程里算，避免拖慢监听线程的对账节奏。
+    判重在本轮回调里同步完成——此时增量下载还没跑，A 库里是「下载前」的状态。
+    跑在下载之后算，本批命中刚入库，重复数必然等于命中数。
     """
-    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
-    if not notify_mod.reconcile_enabled(cfg):
-        return
     ledger = WATCH_LEDGER
-
-    def prepare(items: list[dict]) -> None:
-        if ledger is None:
-            return
-        for row in items:
+    if ledger is not None:
+        for row in rows:
             try:
                 hits = [dict(r) for r in ledger.hits_between(row["start"], row["end"])]
             except Exception:
                 continue
             if not hits:
+                row["duplicates"] = 0
                 continue
             found_uid, found_pair = _lookup_hits_dups(hits)
             row["duplicates"] = sum(
                 1 for h in hits if _hit_is_duplicate(h, found_uid, found_pair))
-
-    notify_mod.send_reconcile_async(cfg, rows, prepare)
+    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+    if not notify_mod.reconcile_enabled(cfg):
+        return
+    notify_mod.send_reconcile_async(cfg, rows)
 
 
 # --------------------------------------------------------------------------- #

@@ -193,7 +193,8 @@ CREATE INDEX IF NOT EXISTS idx_watch_forwards_created ON watch_forwards(created_
 CREATE TABLE IF NOT EXISTS watch_reconcile (
     key       TEXT PRIMARY KEY,     -- <date>@<HH:MM>
     checked_at TEXT,
-    result    TEXT
+    result    TEXT,
+    duplicates INTEGER              -- 对账时刻（增量下载之前）的「库里已存在」快照
 );
 """
 
@@ -235,11 +236,15 @@ class WatchLedger:
         self._lock = threading.Lock()
 
     def _migrate_columns(self) -> None:
-        """老台账补列：file_name / unique_id（CREATE TABLE IF NOT EXISTS 不会改已存在的表）。"""
+        """老台账补列：file_name / unique_id / duplicates（CREATE TABLE IF NOT EXISTS
+        不会改已存在的表）。"""
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(watch_hits)")}
         for name in ("file_name", "unique_id"):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE watch_hits ADD COLUMN {name} TEXT")
+        rec_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(watch_reconcile)")}
+        if "duplicates" not in rec_cols:
+            self.conn.execute("ALTER TABLE watch_reconcile ADD COLUMN duplicates INTEGER")
 
     def close(self) -> None:
         with self._lock:
@@ -435,11 +440,12 @@ class WatchLedger:
                 "SELECT 1 FROM watch_reconcile WHERE key=?", (key,)).fetchone()
         return row is not None
 
-    def mark_reconcile(self, key: str, result: str) -> None:
+    def mark_reconcile(self, key: str, result: str,
+                       duplicates: int | None = None) -> None:
         with self._lock:
             self.conn.execute(
-                "INSERT OR REPLACE INTO watch_reconcile(key, checked_at, result)"
-                " VALUES(?,?,?)", (key, self._iso_now(), result))
+                "INSERT OR REPLACE INTO watch_reconcile(key, checked_at, result, duplicates)"
+                " VALUES(?,?,?,?)", (key, self._iso_now(), result, duplicates))
             self.conn.commit()
 
 
@@ -836,41 +842,47 @@ class Watcher:
     def reconcile(self) -> list[str]:
         """执行到期窗口对账：零命中即告警；返回告警文本列表（供调用方展示）。
 
-        每真实对账一个窗口就回调 on_reconcile（供 Web 侧顺带跑一次增量入库）；
-        没有到期窗口时不触发，避免每轮空转。本轮各窗口的「命中 / 重复」汇总通过
-        on_reconcile_report 回调（钉钉对账通知用），命中去重口径由调用方提供。
+        顺序固定为：统计命中 → 补算「重复」快照 → 写对账记录 → 触发增量下载。
+        判重必须跑在下载之前：下载会把本批命中写进库，事后再比对必然「全命中都重复」，
+        历史窗口的重复数就永久失真了。
         """
         alerts: list[str] = []
         delay = int(self.cfg.get("reconcile_delay_min", 30))
-        checked = 0
-        rows: list[dict] = []
+        checked: list[tuple[str, datetime, str, dict]] = []
         for key, start, label in self.due_reconcile_keys():
             end = start + timedelta(minutes=delay)
             n = self.ledger.count_hits(start, end, HIT_STATUSES)
             stats = self.ledger.window_stats(start, end)
-            rows.append({"label": label, "start": start, "end": end,
-                         "hits": n, "duplicates": 0,
-                         "failed": stats.get("failed", 0),
-                         "missed": stats.get("missed", 0)})
-            if n == 0:
-                msg = (f"{label} 窗口零命中（{start.strftime('%m-%d %H:%M')} 起 "
+            row = {"label": label, "start": start, "end": end,
+                   "hits": n, "duplicates": 0,
+                   "failed": stats.get("failed", 0),
+                   "missed": stats.get("missed", 0)}
+            checked.append((key, start, label, row))
+
+        # 判重在下单之前：调用方扫库补算「库里已存在」条数（很快），随后落成快照。
+        rows = [row for _key, _start, _label, row in checked]
+        if rows and self.on_reconcile_report is not None:
+            try:
+                self.on_reconcile_report(rows)
+            except Exception as exc:  # 通知/判重失败不能影响对账本身
+                self.alarm(f"对账判重异常：{exc}")
+
+        for key, start, _label, row in checked:
+            if row["hits"] == 0:
+                msg = (f"{row['label']} 窗口零命中（{start.strftime('%m-%d %H:%M')} 起 "
                        f"{delay} 分钟内没有可转发的资源）")
                 self.alarm(msg)
                 alerts.append(msg)
-                self.ledger.mark_reconcile(key, "zero")
+                self.ledger.mark_reconcile(key, "zero", duplicates=row["duplicates"])
             else:
-                self.ledger.mark_reconcile(key, f"ok({n})")
-            checked += 1
+                self.ledger.mark_reconcile(key, f"ok({row['hits']})",
+                                           duplicates=row["duplicates"])
+
         if checked and self.on_reconcile is not None:
             try:
-                self.on_reconcile(checked)
+                self.on_reconcile(len(checked))
             except Exception as exc:  # 回调失败不能影响对账本身
                 self.alarm(f"对账后置任务异常：{exc}")
-        if checked and self.on_reconcile_report is not None:
-            try:
-                self.on_reconcile_report(rows)
-            except Exception as exc:  # 通知回调同样不能影响对账
-                self.alarm(f"对账通知异常：{exc}")
         return alerts
 
 
