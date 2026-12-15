@@ -541,6 +541,9 @@ class Job:
             self.gate: t.ConcurrencyGate | None = None  # 当前任务的并发闸门（可运行中调整）
             self.loop: asyncio.AbstractEventLoop | None = None  # 闸门所在的事件循环
             self.task_id: str | None = None  # 对应的持久化任务记录；重试等临时任务为空
+            # 黑名单转重试：记录挂到哪条父任务下的哪个子记录（普通任务均为 None）
+            self.retry_of: str | None = None
+            self.retry_id: str | None = None
             self.library_id = None
             self.library_name = None
             self.counters = dict.fromkeys(COUNTER_KEYS, 0)
@@ -687,7 +690,10 @@ class Job:
                         f"；重试 {payload['retry_rounds']} 轮，"
                         f"补回 {payload.get('recovered', 0)} 个"
                     )
-            _task_event(self.task_id, name, payload)
+            if self.retry_of and self.retry_id:
+                _retry_event(self.retry_of, self.retry_id, name, payload)
+            else:
+                _task_event(self.task_id, name, payload)
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -964,16 +970,117 @@ def _task_event(task_id: str | None, name: str, payload: dict) -> None:
             stats["retry_rounds"] = payload.get("retry_rounds", 0)
             stats["recovered"] = payload.get("recovered", 0)
             stats["blacklisted"] = payload.get("blacklisted", 0)
-            task["message"] = (
-                f"下载 {payload.get('downloaded', 0)}，跳过 {payload.get('skipped', 0)}"
-                f"（拉黑 {payload.get('blacklisted', 0)}），"
-                f"失败 {payload.get('failed', 0)}，超大跳过 {payload.get('too_large', 0)}，"
-                f"取消 {payload.get('cancelled', 0)}"
-            )
+            task["message"] = _summary_message(payload)
             force = True
         if force or time.monotonic() - (task.get("_last_write") or 0.0) >= TASK_WRITE_INTERVAL:
             task["_last_write"] = time.monotonic()
             _tasks_save()
+
+
+def _summary_message(payload: dict) -> str:
+    """任务收尾统计文案：父任务与「重试」子记录共用同一口径。"""
+    return (f"下载 {payload.get('downloaded', 0)}，跳过 {payload.get('skipped', 0)}"
+            f"（拉黑 {payload.get('blacklisted', 0)}），"
+            f"失败 {payload.get('failed', 0)}，超大跳过 {payload.get('too_large', 0)}，"
+            f"取消 {payload.get('cancelled', 0)}")
+
+
+def _retry_append(parent_id: str, msg_ids: list[int]) -> str | None:
+    """在父任务下追加一条「重试」子记录（running），立即落盘；返回子记录 id。
+
+    父任务不存在（记录被删等极端情况）时返回 None，调用方退化为不记子记录。
+    """
+    with _TASKS_LOCK:
+        parent = _task_find(parent_id)
+        if parent is None:
+            return None
+        retry_id = uuid.uuid4().hex[:8]
+        parent.setdefault("retries", []).append({
+            "id": retry_id,
+            "kind": "blacklist_retry",
+            "msg_ids": [int(x) for x in msg_ids],
+            "status": "running",
+            "message": "",
+            "created_at": _task_now(),
+            "started_at": _task_now(),
+            "finished_at": None,
+            "stats": {"total": len(msg_ids)},
+        })
+        parent["updated_at"] = _task_now()
+        _tasks_save()
+        return retry_id
+
+
+def _retry_find(parent_id: str, retry_id: str) -> tuple[dict, dict] | None:
+    """定位父任务与子记录，返回 (parent, retry)。"""
+    with _TASKS_LOCK:
+        parent = _task_find(parent_id)
+        if parent is None:
+            return None
+        for retry in parent.get("retries") or []:
+            if retry.get("id") == retry_id:
+                return parent, retry
+    return None
+
+
+def _retry_event(parent_id: str, retry_id: str, name: str, payload: dict) -> None:
+    """把重试任务事件写进父任务下的子记录；统计口径与主任务一致。"""
+    force = False
+    with _TASKS_LOCK:
+        found = _retry_find(parent_id, retry_id)
+        if found is None:
+            return
+        parent, retry = found
+        stats = retry.setdefault("stats", {})
+        now = _task_now()
+        if name == "plan":
+            retry["status"] = "running"
+            stats["total"] = len(payload.get("items") or [])
+        elif name == "progress":
+            stats["checked"] = payload.get("checked", stats.get("checked", 0))
+            stats["total"] = payload.get("total", stats.get("total"))
+            for key in COUNTER_KEYS:
+                if key in payload:
+                    stats[key] = payload[key]
+        elif name == "summary":
+            retry["status"] = "done"
+            retry["finished_at"] = now
+            stats["total"] = payload.get("files", stats.get("total", 0))
+            stats["checked"] = payload.get("files", stats.get("checked", 0))
+            for key in COUNTER_KEYS:
+                if key in payload:
+                    stats[key] = payload[key]
+            stats["retry_rounds"] = payload.get("retry_rounds", 0)
+            stats["recovered"] = payload.get("recovered", 0)
+            stats["blacklisted"] = payload.get("blacklisted", 0)
+            retry["message"] = _summary_message(payload)
+            force = True
+        elif name in ("retry_queue", "retry_wait", "retry_round"):
+            retry["status"] = "retrying"
+        else:
+            return  # 其余事件不持久化，与主任务一致
+        parent["updated_at"] = now
+        if force or time.monotonic() - (parent.get("_last_write") or 0.0) >= TASK_WRITE_INTERVAL:
+            parent["_last_write"] = time.monotonic()
+            _tasks_save()
+
+
+def _retry_set_status(parent_id: str | None, retry_id: str | None,
+                      status: str, message: str | None = None) -> None:
+    """重试任务的异常收尾：把子记录置为出错并落盘。"""
+    if not parent_id or not retry_id:
+        return
+    with _TASKS_LOCK:
+        found = _retry_find(parent_id, retry_id)
+        if found is None:
+            return
+        parent, retry = found
+        retry["status"] = status
+        if message is not None:
+            retry["message"] = message
+        retry["finished_at"] = _task_now()
+        parent["updated_at"] = retry["finished_at"]
+        _tasks_save()
 
 
 def _notify_job_done(task: dict | None, summary: dict | None = None,
@@ -1182,6 +1289,16 @@ def run_job(params: dict, lib: dict) -> None:
         )
 
     task_id = JOB.task_id
+    retry_of, retry_id = JOB.retry_of, JOB.retry_id
+
+    def notify_task() -> dict | None:
+        """通知用的任务 brief：重试任务取父任务名并标注「黑名单转重试」。"""
+        if retry_of:
+            brief = _task_brief(retry_of)
+            if brief is not None:
+                brief["name"] = f"{brief.get('name') or '未命名任务'} · 黑名单转重试"
+            return brief
+        return _task_brief(task_id)
 
     def worker():
         JOB.started_at = datetime.now().isoformat(timespec="seconds")
@@ -1195,13 +1312,14 @@ def run_job(params: dict, lib: dict) -> None:
                 JOB.message = "任务失败"
                 JOB.finished_at = datetime.now().isoformat(timespec="seconds")
             _task_set_status(task_id, "error", f"任务失败：{exc}")
+            _retry_set_status(retry_of, retry_id, "error", f"任务失败：{exc}")
             try:
-                _notify_job_done(_task_brief(task_id), error=str(exc))
+                _notify_job_done(notify_task(), error=str(exc))
             except Exception:  # 通知绝不影响任务收尾
                 pass
             return
         try:
-            _notify_job_done(_task_brief(task_id), summary)
+            _notify_job_done(notify_task(), summary)
         except Exception:  # 通知绝不影响任务收尾
             pass
 
@@ -1210,10 +1328,13 @@ def run_job(params: dict, lib: dict) -> None:
     thread.start()
 
 
-def start_retry_job(ids: list[int], *, lib_id=None) -> str | None:
+def start_retry_job(ids: list[int], *, lib_id=None, parent_id: str | None = None,
+                    base_params: dict | None = None) -> str | None:
     """重开一个只含指定文件的任务（黑名单移出后重新下载用）。
 
-    沿用上一个任务的并发/超时/尝试次数参数。成功返回 None，失败返回错误文案。
+    参数优先级：base_params（被操作任务自己的快照）> 上一个任务的 JOB 快照 > 默认值。
+    成功返回 None，失败返回错误文案。
+    parent_id 非空时在对应父任务下追加一条「重试」子记录，让任务历史可见。
     """
     if CLEANUP.running:
         return "正在清理收藏，请等删除结束后再重试"
@@ -1223,17 +1344,23 @@ def start_retry_job(ids: list[int], *, lib_id=None) -> str | None:
     lib = t.get_library(lib_id) if lib_id else None
     if lib is None:
         lib = t.active_library()
-    # 沿用上一个任务的参数再 reset（reset 会把它们重置成默认值）
-    concurrency = JOB.concurrency or t.DEFAULT_CONCURRENCY
-    stall_timeout = JOB.stall_timeout
-    max_attempts = JOB.max_attempts
+    # 沿用参数再 reset（reset 会把它们重置成默认值）
+    base = dict(base_params or {})
+    concurrency = base.get("concurrency") or JOB.concurrency or t.DEFAULT_CONCURRENCY
+    stall_timeout = base.get("stall_timeout") or JOB.stall_timeout
+    max_attempts = base.get("max_attempts") or JOB.max_attempts
+    fail_action = base.get("fail_action") or "blacklist"
     JOB.control = t.JobControl()
     JOB.reset("running")
+    retry_id = _retry_append(parent_id, ids) if parent_id else None
     with JOB.lock:
         JOB.library_id = lib["id"]
         JOB.library_name = lib["name"]
+        JOB.retry_of = parent_id if retry_id else None
+        JOB.retry_id = retry_id
     run_job({"retry_ids": ids, "concurrency": concurrency,
-             "stall_timeout": stall_timeout, "max_attempts": max_attempts}, lib)
+             "stall_timeout": stall_timeout, "max_attempts": max_attempts,
+             "fail_action": fail_action}, lib)
     return None
 
 
@@ -1679,21 +1806,42 @@ class Handler(BaseHTTPRequestHandler):
                 raw = [body.get("id")]
             all_flag = raw == "all"
             fallback_task = None
+            # 指定任务时只处理该任务自己的黑名单：多个历史任务可能各自遗留一批，
+            # 不能都落到「最近一条任务」上。
+            target_task = None
+            target_id = str(body.get("task_id") or "").strip()
+            if target_id:
+                target_task = _task_find(target_id)
+                if target_task is None:
+                    self.send_error_json("指定的任务记录不存在")
+                    return
+                if JOB.running and JOB.task_id != target_id:
+                    self.send_error_json("当前有别的任务在运行，请先停止再操作该任务的黑名单")
+                    return
             if all_flag:
-                # 一键互转：加入=把当前所有失败文件拉黑；移出=把当前所有黑名单文件恢复
-                with JOB.lock:
-                    if remove:
-                        ids = [mid for mid in JOB.order
-                               if JOB.files[mid]["status"] == "blacklisted"]
-                    else:
-                        ids = [mid for mid in JOB.order
-                               if JOB.files[mid]["status"] in ("failed", "missing")]
-                if not ids and remove and not JOB.running:
-                    # 任务已结束且实时清单已清空（刷新页面/重启服务）：回退到任务记录里
-                    # 持久化的黑名单 ID，这样「黑名单转重试」在任何时候都还能用一次。
-                    fallback_task = _latest_blacklist_task(JOB.library_id)
-                    if fallback_task is not None:
-                        ids = [int(x) for x in fallback_task.get("blacklist") or []]
+                live_target = JOB.running and target_task is not None and JOB.task_id == target_id
+                if target_task is not None and not remove and not live_target:
+                    self.send_error_json("该任务已结束，不能再新增黑名单")
+                    return
+                if remove and target_task is not None and not live_target:
+                    # 历史任务没有实时文件清单，黑名单来自它自己持久化的记录
+                    ids = [int(x) for x in (target_task.get("blacklist") or [])]
+                    fallback_task = target_task
+                else:
+                    # 一键互转：加入=把当前所有失败文件拉黑；移出=把当前所有黑名单文件恢复
+                    with JOB.lock:
+                        if remove:
+                            ids = [mid for mid in JOB.order
+                                   if JOB.files[mid]["status"] == "blacklisted"]
+                        else:
+                            ids = [mid for mid in JOB.order
+                                   if JOB.files[mid]["status"] in ("failed", "missing")]
+                    if not ids and remove and not JOB.running:
+                        # 任务已结束且实时清单已清空（刷新页面/重启服务）：回退到任务记录里
+                        # 持久化的黑名单 ID，这样「黑名单转重试」在任何时候都还能用一次。
+                        fallback_task = _latest_blacklist_task(JOB.library_id)
+                        if fallback_task is not None:
+                            ids = [int(x) for x in fallback_task.get("blacklist") or []]
                 if not ids:
                     self.send_error_json("没有可转换的文件")
                     return
@@ -1725,7 +1873,7 @@ class Handler(BaseHTTPRequestHandler):
                         item["status"] = "blacklisted"
             # 写回任务记录并落盘：服务重启/续跑后依然生效（任务级，不跨任务）
             with _TASKS_LOCK:
-                task = _task_find(JOB.task_id) or fallback_task
+                task = target_task or _task_find(JOB.task_id) or fallback_task
                 if task is not None:
                     cur = {int(x) for x in (task.get("blacklist") or [])}
                     cur = (cur - set(ids)) if remove else (cur | set(ids))
@@ -1741,8 +1889,12 @@ class Handler(BaseHTTPRequestHandler):
                     mode = "wake"
                 else:
                     # 任务已结束：直接重开一个只含这些文件的任务，转换才有意义
-                    lib_id = JOB.library_id or (fallback_task or {}).get("library_id")
-                    msg = start_retry_job(ids, lib_id=lib_id)
+                    owner = target_task or fallback_task or {}
+                    lib_id = owner.get("library_id") or JOB.library_id
+                    # 子记录挂到原任务下（当前任务记录，或指定/回退的黑名单任务记录）
+                    parent_id = owner.get("id") or JOB.task_id
+                    msg = start_retry_job(ids, lib_id=lib_id, parent_id=parent_id,
+                                          base_params=owner.get("params"))
                     mode = "job"
             if msg:
                 self.send_error_json(msg)

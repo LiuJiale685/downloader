@@ -182,7 +182,15 @@
       <div id="taskBlacklist" class="muted"
         style="font-size:11.5px;margin-top:6px;max-height:26vh;overflow:auto;word-break:break-all"></div>
     </div>
+    <div id="taskRetriesWrap" style="margin-top:14px;display:none">
+      <b style="font-size:12.5px">重试记录</b>
+      <span class="muted" id="taskRetriesHint" style="font-size:11.5px;margin-left:8px"></span>
+      <div id="taskRetries"
+        style="font-size:12px;margin-top:6px;max-height:32vh;overflow:auto"></div>
+    </div>
     <div style="margin-top:14px;display:flex;gap:10px;justify-content:flex-end">
+      <button class="ghost" id="taskRetryBlacklist" disabled
+        title="只重试该任务自己遗留的黑名单文件；整批处理，不逐条勾选">黑名单转重试</button>
       <button class="primary" id="taskClose2">关闭</button>
     </div>
   </div>

@@ -4,7 +4,8 @@
  * renderSidebarLive / startPolling / STATE_LABEL。
  */
 const dl = { kinds:new Set(["photo","video","animation","sticker","audio","voice","document"]),
-             lastKey:"", page:1, per:100, lastJob:null, jobStatus:"" };
+             lastKey:"", page:1, per:100, lastJob:null, jobStatus:"",
+             selectedTaskId:null, detailTaskId:null, histKey:"" };
 /* 状态筛选：默认只看「下载中」；在表头「状态」上点选切换，
  * 空集合表示不过滤（显示全部）。 */
 const ACTIVE_STATUS = ["downloading"];
@@ -52,6 +53,21 @@ function taskStatsText(t){
   if(t.unfinished) bits.push(`剩余 ${t.unfinished}`);
   return bits.join(" · ") || (t.message||"");
 }
+function taskRetryText(t){
+  const rs=t.retries||[];
+  if(!rs.length) return "";
+  const live=rs.find(r=>r.status==="running"||r.status==="retrying");
+  if(live) return `↳ 黑名单转重试 ×${rs.length}，进行中`;
+  const last=rs[rs.length-1], s=last.stats||{};
+  const when=fmtShortTime(last.finished_at||last.started_at||last.created_at);
+  const tail=`下载 ${s.downloaded||0}，失败 ${s.failed||0}${when?`（${when}）`:""}`;
+  return `↳ 黑名单转重试 ×${rs.length}，最近：${tail}`;
+}
+function fmtShortTime(v){
+  if(!v) return "";
+  const m=String(v).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
+  return m?`${m[2]}-${m[3]} ${m[4]}`:"";
+}
 function renderTasks(tasks){
   const box=$("taskList");
   if(!tasks.length){
@@ -64,14 +80,20 @@ function renderTasks(tasks){
   box.innerHTML=tasks.map(t=>{
     const isCurrent=(t.id===currentId)&&busy;
     const runLabel=isCurrent?"进行中":(t.status==="done"?"再次运行":"继续");
-    return `<div data-task-id="${escapeHtml(t.id)}"
-      style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;
-      padding:10px 0;border-bottom:1px solid rgba(255,255,255,.07)">
+    const bl=(t.blacklist||[]).length;
+    const legacy=bl>0;
+    const selected=t.id===dl.selectedTaskId;
+    const cls=["task-card",legacy?"legacy":"",selected?"sel":""].filter(Boolean).join(" ");
+    return `<div data-task-id="${escapeHtml(t.id)}" data-task-select="${escapeHtml(t.id)}" class="${cls}"
+      title="${legacy?`该任务遗留 ${bl} 个黑名单文件，可点选后「黑名单转重试」`:"点击可查看该任务快照"}">
       <div style="flex:1;min-width:260px">
-        <div><b>${escapeHtml(t.name||"未命名任务")}</b>
-          <span class="pill task-state ${taskPillClass(t)}">${escapeHtml(taskState(t))}</span></div>
+        <div><b class="task-name">${escapeHtml(t.name||"未命名任务")}</b>
+          <span class="pill task-state ${taskPillClass(t)}">${escapeHtml(taskState(t))}</span>
+          ${legacy?`<span class="task-badge">遗留黑名单 ${bl}</span>`:""}
+          ${selected?`<span class="task-badge sel-badge">当前查看</span>`:""}</div>
         <div class="muted" style="font-size:11.5px;margin-top:3px">${escapeHtml(taskParamText(t))}</div>
         <div class="muted task-stats" style="font-size:11.5px;margin-top:2px">${escapeHtml(taskStatsText(t))}</div>
+        ${taskRetryText(t)?`<div class="muted" style="font-size:11.5px;margin-top:2px">${escapeHtml(taskRetryText(t))}</div>`:""}
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <button class="ghost" data-task-detail="${escapeHtml(t.id)}" style="padding:5px 10px"
@@ -84,6 +106,54 @@ function renderTasks(tasks){
       </div></div>`;
   }).join("");
 }
+/* 当前点选查看的任务记录（未选 = 跟随实时任务） */
+function selectedTask(){
+  if(!dl.selectedTaskId) return null;
+  return _tasksCache.find(t=>t.id===dl.selectedTaskId)||null;
+}
+function selectTask(id){
+  dl.selectedTaskId=(dl.selectedTaskId===id)?null:id;  // 再点一次取消选中
+  dl.lastKey=""; dl.histKey=""; dl.page=1;
+  renderTasks(_tasksCache);
+  if(dl.lastJob) renderJob(dl.lastJob);
+}
+/* 历史任务快照：没有实时文件清单，只回显统计、消息与黑名单口径，
+ * 顶部「失败转黑名单 / 黑名单转重试」随之作用在该任务上。 */
+function renderHistTask(t,job){
+  const s=t.stats||{}, bl=(t.blacklist||[]).length;
+  const total=s.total!=null?s.total:0, checked=s.checked||0;
+  const busy=!!(job&&TASK_LIVE.has(job.status));
+  // 轮询每秒都会走到这里；同一任务同一份数据不必重绘（避免列表闪动）
+  const key=[t.id,t.status,t.message,checked,total,bl,JSON.stringify(s),busy].join("#");
+  if(key===dl.histKey) return;
+  dl.histKey=key;
+  const pill=$("statePill");
+  pill.className="pill "+taskPillClass(t);
+  pill.textContent=taskState(t);
+  $("counterRow").innerHTML=[["任务",t.name||"未命名任务"],
+    ["已完成",`${checked}/${s.total!=null?s.total:"?"}`],
+    ["下载",s.downloaded||0],["跳过",s.skipped||0],["超大",s.too_large||0],
+    ["取消",s.cancelled||0],["失败",s.failed||0],["拉黑",bl],
+    ["重试轮次",s.retry_rounds||0],["目录",t.library_name||"—"]]
+    .map(([k,v])=>`<span>${k} <b>${escapeHtml(v)}</b></span>`).join("");
+  $("estimateRow").style.display="none";
+  $("progressBar").style.width=(total?Math.round(checked*100/total):0)+"%";
+  $("retryRow").style.display="none";
+  $("messageLine").textContent=(t.message||"")
+    +(bl?`　（该任务遗留 ${bl} 个黑名单，可点「黑名单转重试」）`:"");
+  $("btnStart").disabled=busy; $("btnIncremental").disabled=busy;
+  // 这里展示的永远不是正在跑的那个任务，暂停/结束按钮不应对着历史快照生效
+  $("btnStop").disabled=true; $("btnPause").disabled=true;
+  $("btnPause").textContent="暂停下载";
+  $("btnBlacklistAll").disabled=true;
+  $("btnBlacklistAll").textContent="失败转黑名单";
+  $("btnUnblacklistAll").disabled=!bl;
+  $("btnUnblacklistAll").textContent=bl?`黑名单转重试（${bl}）`:"黑名单转重试";
+  $("fileRows").innerHTML=`<tr><td colspan="${colSpan()}" class="empty">`
+    +`正在查看历史任务「${escapeHtml(t.name||"未命名任务")}」的快照，没有实时文件清单。`
+    +` 再次点该任务卡片可取消选中，回到实时任务。</td></tr>`;
+  $("pager").innerHTML="";
+}
 let _tasksSeq=0;
 let _tasksCache=[];
 async function loadTasks(){
@@ -94,6 +164,9 @@ async function loadTasks(){
     const d=await r.json();
     if(!d.ok || seq!==_tasksSeq) return;
     _tasksCache=d.tasks||[];
+    if(dl.selectedTaskId && !_tasksCache.some(t=>t.id===dl.selectedTaskId)){
+      dl.selectedTaskId=null;  // 选中的记录被删除/切库后自动回到实时视图
+    }
     renderTasks(_tasksCache);
   }catch(e){ /* 网络抖动下一轮再说 */ }
 }
@@ -130,12 +203,52 @@ function showTaskDetail(id){
   $("taskBlacklistWrap").style.display=bl.length?"":"none";
   $("taskBlacklistHint").textContent=bl.length?`共 ${bl.length} 个消息 ID（本次任务不再下载）`:"";
   $("taskBlacklist").textContent=bl.join("、");
+  // 详情弹窗内的整批「黑名单转重试」：只作用在该任务自己的黑名单上
+  dl.detailTaskId=t.id;
+  const retryBtn=$("taskRetryBlacklist");
+  retryBtn.disabled=!bl.length;
+  retryBtn.textContent=bl.length?`黑名单转重试（${bl.length}）`:"黑名单转重试";
+  retryBtn.title=bl.length
+    ? `把这 ${bl.length} 个文件移出黑名单并重开任务重下（整批处理）`
+    : "该任务没有遗留黑名单";
+  renderTaskRetries(t.retries||[]);
   if(!$("taskModal").open) $("taskModal").showModal();
+}
+const RETRY_STATE_LABEL={running:"进行中",retrying:"重试中",done:"已完成",error:"出错"};
+function renderTaskRetries(rs){
+  const wrap=$("taskRetriesWrap");
+  if(!wrap) return;
+  wrap.style.display=rs.length?"":"none";
+  if(!rs.length) return;
+  $("taskRetriesHint").textContent=`共 ${rs.length} 次（黑名单转重试）`;
+  $("taskRetries").innerHTML=rs.map((r,i)=>{
+    const s=r.stats||{};
+    const state=r.status==="done"?"ok":(r.status==="error"?"warn":
+      (r.status==="running"||r.status==="retrying"?"run":""));
+    const bits=[`文件 ${s.total!=null?s.total:((r.msg_ids||[]).length)}`];
+    if(s.downloaded) bits.push(`下载 ${s.downloaded}`);
+    if(s.failed) bits.push(`失败 ${s.failed}`);
+    if(s.skipped) bits.push(`跳过 ${s.skipped}`);
+    if(s.cancelled) bits.push(`取消 ${s.cancelled}`);
+    const msgIds=(r.msg_ids||[]).join("、");
+    return `<div style="padding:6px 0;border-top:1px solid rgba(255,255,255,.07)">
+      <div><b>第 ${i+1} 次</b>
+        <span class="pill ${state}">${escapeHtml(RETRY_STATE_LABEL[r.status]||r.status||"—")}</span>
+        <span class="muted" style="font-size:11.5px;margin-left:6px">
+          ${escapeHtml(fmtTaskTime(r.started_at||r.created_at))} → ${escapeHtml(fmtTaskTime(r.finished_at))}
+        </span></div>
+      <div class="muted" style="font-size:11.5px;margin-top:2px">${escapeHtml(bits.join(" · "))}</div>
+      ${r.message?`<div class="muted" style="font-size:11.5px;margin-top:2px">${escapeHtml(r.message)}</div>`:""}
+      ${msgIds?`<details style="margin-top:2px"><summary class="muted" style="font-size:11.5px;cursor:pointer">消息 ID（${(r.msg_ids||[]).length}）</summary>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;word-break:break-all">${escapeHtml(msgIds)}</div></details>`:""}
+    </div>`;
+  }).join("");
 }
 async function continueTask(id){
   const r=await fetch(`/api/tasks/${encodeURIComponent(id)}/continue`,{method:"POST"});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"继续失败"); return; }
+  dl.selectedTaskId=null;  // 继续任务即回到实时视图
   dl.lastKey=""; dl.page=1;
   toast("已开始继续任务，正在重新扫描收藏...");
   loadTasks();
@@ -375,6 +488,12 @@ function renderJob(job){
   syncLiveTask(job);
   renderSidebarLive(job);
   maybeShowFailReport(job);
+  // 点选了某个历史任务、且它不是正在跑的那个：整页展示该任务快照
+  const hist=selectedTask();
+  if(hist && !(job.task_id===hist.id && TASK_LIVE.has(job.status))){
+    renderHistTask(hist,job);
+    return;
+  }
   const busy=job.status==="running"||job.status==="scanning"||
              job.status==="retrying"||job.status==="paused";
   const paused=job.status==="paused";
@@ -446,6 +565,7 @@ async function startJob(incremental=false){
   // 增量扫描以「上次已入库水位」为准，日期范围不参与（否则默认今天会漏掉更早的新消息）
   if(!incremental && since&&until&&since>until){ toast("开始日期不能晚于结束日期"); return; }
   if(dl.kinds.size===0){ toast("请选择至少一种类型"); return; }
+  dl.selectedTaskId=null;  // 开新任务就回到实时视图
   dl.lastKey=""; dl.page=1;
   let conc=parseInt($("concurrency").value); if(!conc||conc<1)conc=4; if(conc>16)conc=16; $("concurrency").value=conc;
   // 与并发数一样随任务提交，写入任务快照；失败参数先持久化到 config 作为新任务默认值
@@ -473,10 +593,14 @@ async function blacklistFile(id,remove){
   toast(d.ok?(remove?"已移出黑名单，文件将重新下载":"已加入黑名单，本次任务不再下载"):(d.error||"操作失败"));
   dl.lastKey="";
 }
-/* 一键互转：失败清单 ↔ 黑名单。任何时候可用，任务已结束时移出黑名单会重开任务。 */
+/* 一键互转：失败清单 ↔ 黑名单。任何时候可用，任务已结束时移出黑名单会重开任务。
+ * 选中了历史任务时只处理该任务自己的黑名单，不会落到「最近一条任务」上。 */
 async function convertAll(remove){
+  const sel=selectedTask();
+  const body={ids:"all"};
+  if(sel) body.task_id=sel.id;
   const r=await fetch(remove?"/api/blacklist/remove":"/api/blacklist",
-    {method:"POST",body:JSON.stringify({ids:"all"})});
+    {method:"POST",body:JSON.stringify(body)});
   const d=await r.json();
   if(!d.ok){ toast(d.error||"转换失败"); return; }
   toast(remove
@@ -484,7 +608,9 @@ async function convertAll(remove){
         ? `已重开任务，重新下载 ${d.count} 个文件`
         : `已把 ${d.count} 个文件移出黑名单并重新入队`)
     : `已把 ${d.count} 个失败文件加入黑名单`);
+  if(sel && remove) dl.selectedTaskId=null;  // 该任务的黑名单已消费，回到实时任务视图
   dl.lastKey=""; dl.page=1;
+  loadTasks();
 }
 async function postControl(url,id,okMsg){
   const r=await fetch(url,{method:"POST",body:JSON.stringify(id==null?{}:{id})});
@@ -630,6 +756,24 @@ $("failClose2").onclick=()=>$("failModal").close();
 $("failModal").addEventListener("click",e=>{ if(e.target===$("failModal")) $("failModal").close(); });
 $("taskClose").onclick=()=>$("taskModal").close();
 $("taskClose2").onclick=()=>$("taskModal").close();
+$("taskRetryBlacklist").onclick=async()=>{
+  const id=dl.detailTaskId;
+  if(!id) return;
+  $("taskRetryBlacklist").disabled=true;
+  try{
+    const r=await fetch("/api/blacklist/remove",{method:"POST",
+      body:JSON.stringify({ids:"all",task_id:id})});
+    const d=await r.json();
+    if(!d.ok){ toast(d.error||"转换失败"); $("taskRetryBlacklist").disabled=false; return; }
+    toast(d.mode==="job"?`已重开任务，重新下载 ${d.count} 个文件`
+      :`已把 ${d.count} 个文件移出黑名单并重新入队`);
+    if(dl.selectedTaskId===id) dl.selectedTaskId=null;
+    $("taskModal").close();
+    dl.lastKey=""; dl.page=1;
+    await loadTasks();
+    if(dl.lastJob) renderJob(dl.lastJob);
+  }catch(e){ toast("转换失败："+e.message); $("taskRetryBlacklist").disabled=false; }
+};
 $("taskModal").addEventListener("click",e=>{ if(e.target===$("taskModal")) $("taskModal").close(); });
 refreshLibSelect();
 $("btnPause").onclick=togglePause;
@@ -686,6 +830,8 @@ document.addEventListener("click",e=>{
   if(tc){ continueTask(tc.dataset.taskContinue); return; }
   const delTask=e.target.closest("[data-task-del]");
   if(delTask){ deleteTask(delTask.dataset.taskDel); return; }
+  const selCard=e.target.closest("[data-task-select]");
+  if(selCard){ selectTask(selCard.dataset.taskSelect); return; }
   const c=e.target.closest("[data-cancel]");
   if(c){ cancelFile(parseInt(c.dataset.cancel)); return; }
   const bl=e.target.closest("[data-blacklist]");

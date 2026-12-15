@@ -876,6 +876,176 @@ class TaskStoreTest(unittest.TestCase):
                 srv.TASKS_PATH, srv._TASKS = orig_path, orig_tasks
 
 
+class StallCancelTest(unittest.IsolatedAsyncioTestCase):
+    """停滞判定成立时要先 cancelDownload，保留残片，再抛 408。"""
+
+    class _Engine:
+        def __init__(self, file_id):
+            self.file_id = file_id
+            self.calls = []
+
+        async def request(self, obj, timeout=60.0):
+            self.calls.append(obj["@type"])
+            if obj["@type"] == "downloadFile":
+                return {"file": {"id": self.file_id, "local": {}}}
+            return {"@type": "ok"}
+
+    def _engine(self, file_id):
+        eng = object.__new__(td.TDEngine)  # 绕过 __init__，避免抢 tdlib_db 锁
+        fake = self._Engine(file_id)
+        eng.request = fake.request
+        eng._proxy_gen = 0
+        eng._file_subs = {}
+        import threading
+        eng._file_subs_lock = threading.Lock()
+        return eng, fake
+
+    async def test_stall_cancels_before_raising(self):
+        file_id = 4242
+
+        class Msg:
+            class file:
+                id = file_id
+                size = 1024
+
+        eng, fake = self._engine(file_id)
+        orig = td.STALL_TIMEOUT
+        td.STALL_TIMEOUT = 0.2  # 一个 0.5s 等待周期后就判定停滞
+        try:
+            with mock.patch.object(td, "_unlink_local") as unlink:
+                with self.assertRaises(td.TdError) as ctx:
+                    await eng.download_file(Msg(), Path("nowhere.bin"))
+        finally:
+            td.STALL_TIMEOUT = orig
+        self.assertEqual(ctx.exception.code, 408)
+        self.assertIn("downloadFile", fake.calls)
+        self.assertIn("cancelDownload", fake.calls, "停滞必须先取消 TDLib 后台下载")
+        self.assertLess(fake.calls.index("cancelDownload"),
+                        len(fake.calls), "取消应在抛错之前发出")
+        unlink.assert_not_called()  # 保留本地残片，供续传
+
+    async def test_cancel_failure_does_not_mask_408(self):
+        file_id = 5353
+
+        class Msg:
+            class file:
+                id = file_id
+                size = 1024
+
+        eng, fake = self._engine(file_id)
+
+        async def request(obj, timeout=60.0):
+            fake.calls.append(obj["@type"])
+            if obj["@type"] == "downloadFile":
+                return {"file": {"id": file_id, "local": {}}}
+            if obj["@type"] == "cancelDownload":
+                raise td.TdError(500, "cancel failed")
+            return {"@type": "ok"}
+
+        eng.request = request
+        orig = td.STALL_TIMEOUT
+        td.STALL_TIMEOUT = 0.2
+        try:
+            with self.assertRaises(td.TdError) as ctx:
+                await eng.download_file(Msg(), Path("nowhere.bin"))
+        finally:
+            td.STALL_TIMEOUT = orig
+        self.assertEqual(ctx.exception.code, 408)
+        self.assertIn("cancelDownload", fake.calls)
+
+
+class RetrySubrecordTest(unittest.TestCase):
+    """黑名单转重试：父任务下追加子记录，父任务统计不被覆盖。"""
+
+    def setUp(self):
+        import server as srv
+        self.srv = srv
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = (srv.TASKS_PATH, srv._TASKS)
+        srv.TASKS_PATH = Path(self._tmp.name) / "tasks.json"
+        srv._TASKS = None
+
+    def tearDown(self):
+        self.srv.TASKS_PATH, self.srv._TASKS = self._orig
+        self._tmp.cleanup()
+
+    def _parent(self):
+        return self.srv._task_create({}, {"id": "l1", "name": "库", "path": self._tmp.name})
+
+    def test_events_write_subrecord_only(self):
+        srv = self.srv
+        parent = self._parent()
+        srv._task_event(parent["id"], "summary", {
+            "files": 3, "downloaded": 1, "skipped": 1, "failed": 1,
+            "too_large": 0, "cancelled": 0, "unfinished": 0, "by_user": False,
+        })
+        before = dict(srv._task_list()[0]["stats"])
+
+        retry_id = srv._retry_append(parent["id"], [11, 22])
+        self.assertTrue(retry_id)
+        view = srv._task_list()[0]
+        self.assertEqual(len(view["retries"]), 1)
+        self.assertEqual(view["retries"][0]["status"], "running")
+        self.assertEqual(view["retries"][0]["msg_ids"], [11, 22])
+
+        srv._retry_event(parent["id"], retry_id, "plan", {"items": [{}, {}]})
+        srv._retry_event(parent["id"], retry_id, "progress", {
+            "checked": 1, "total": 2, "downloaded": 1, "failed": 0,
+            "skipped": 0, "too_large": 0, "cancelled": 0,
+        })
+        srv._retry_event(parent["id"], retry_id, "summary", {
+            "files": 2, "downloaded": 2, "skipped": 0, "blacklisted": 0,
+            "failed": 0, "too_large": 0, "cancelled": 0,
+            "unfinished": 0, "by_user": False,
+        })
+        view = srv._task_list()[0]
+        retry = view["retries"][0]
+        self.assertEqual(retry["status"], "done")
+        self.assertEqual(retry["stats"]["total"], 2)
+        self.assertEqual(retry["stats"]["downloaded"], 2)
+        self.assertEqual(retry["stats"]["checked"], 2)
+        self.assertTrue(retry["finished_at"])
+        self.assertIn("下载 2", retry["message"])
+        # 父任务主统计与状态保持不变
+        self.assertEqual(view["stats"], before)
+        self.assertEqual(view["status"], "done")
+
+    def test_persisted_after_reload(self):
+        srv = self.srv
+        parent = self._parent()
+        retry_id = srv._retry_append(parent["id"], [7])
+        srv._retry_event(parent["id"], retry_id, "progress",
+                         {"checked": 1, "total": 1, "downloaded": 1})
+        srv._TASKS = None  # 模拟重启
+        view = srv._task_list()[0]
+        self.assertEqual(view["retries"][0]["id"], retry_id)
+        self.assertEqual(view["retries"][0]["stats"]["downloaded"], 1)
+
+    def test_error_path_marks_subrecord(self):
+        srv = self.srv
+        parent = self._parent()
+        retry_id = srv._retry_append(parent["id"], [9])
+        srv._retry_set_status(parent["id"], retry_id, "error", "任务失败：boom")
+        retry = srv._task_list()[0]["retries"][0]
+        self.assertEqual(retry["status"], "error")
+        self.assertEqual(retry["message"], "任务失败：boom")
+        self.assertTrue(retry["finished_at"])
+
+    def test_retrying_event_marks_subrecord(self):
+        srv = self.srv
+        parent = self._parent()
+        retry_id = srv._retry_append(parent["id"], [9])
+        srv._retry_event(parent["id"], retry_id, "retry_queue", {"count": 1})
+        self.assertEqual(srv._task_list()[0]["retries"][0]["status"], "retrying")
+
+    def test_missing_parent_is_ignored(self):
+        srv = self.srv
+        self.assertIsNone(srv._retry_append("nope", [1]))
+        srv._retry_event("nope", "nope", "summary", {"files": 1})
+        srv._retry_set_status("nope", "nope", "error", "x")
+        self.assertEqual(srv._task_list(), [])
+
+
 class _FakeFile:
     def __init__(self, name, size):
         self.name = name

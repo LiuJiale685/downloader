@@ -1058,6 +1058,16 @@ class TDEngine:
                     raise ConnectionError("代理已切换，重新建立连接")
                 if not state["done"] and \
                         time.monotonic() - state["last_progress"] > STALL_TIMEOUT:
+                    # 停滞判定成立：先取消 TDLib 后台下载。不取消的话 TDLib 会在
+                    # 后台接着把文件下完，转重试时白捡一份完整缓存、瞬间完成，
+                    # 起不到重新下载的作用。保留本地残片（不 _unlink_local），
+                    # 重试时由 TDLib 断点续传从已收字节继续，流量不浪费。
+                    try:
+                        await self.request({"@type": "cancelDownload",
+                                            "file_id": file_id,
+                                            "only_if_pending": False}, timeout=10)
+                    except TdError:
+                        pass
                     raise TdError(408, f"下载停滞：超过 {int(STALL_TIMEOUT)}s 无进度")
                 try:
                     await asyncio.wait_for(done_evt.wait(), timeout=0.5)
