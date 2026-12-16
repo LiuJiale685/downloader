@@ -45,9 +45,6 @@
       <div class="row">
         <div class="field"><label for="since">开始日期</label><input type="date" id="since"></div>
         <div class="field"><label for="until">结束日期</label><input type="date" id="until"></div>
-        <div class="field"><label>日期范围</label>
-          <button class="ghost" id="btnClearDates" type="button" style="padding:7px 12px"
-            title="开始与结束日期都留空时，处理全部收藏">清空（不限）</button></div>
         <div class="field"><label for="maxSize">单文件上限（MB）</label>
           <input type="number" id="maxSize" min="0" step="1" placeholder="不限"></div>
         <div class="field"><label for="limit">最多处理条数</label>
@@ -57,15 +54,6 @@
             <select id="libSelect" style="flex:1"></select>
           </div>
           <div id="libPath" class="muted" style="font-size:11.5px;margin-top:4px"></div>
-        </div>
-        <div class="field" style="flex:1 1 280px"><label for="proxyInput">代理（可热切换）</label>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input id="proxyInput" style="flex:1" autocomplete="off"
-              placeholder="留空=自动探测；也可填 mtproto://… 或 t.me/proxy 链接">
-            <button class="ghost" id="btnProxy" type="button" style="padding:7px 12px"
-              title="先检活再切换；不用重启服务，在传文件会自动用新出口重试">应用</button>
-          </div>
-          <div id="proxyNow" class="muted" style="font-size:11.5px;margin-top:4px">当前：—</div>
         </div>
         <div class="field"><label for="concurrency">并行下载数</label>
           <input type="number" id="concurrency" min="1" max="16" step="1" value="2"

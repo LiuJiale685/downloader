@@ -703,10 +703,6 @@ async function refreshLibSelect(){
 /* ===================== 初始化 ===================== */
 buildKindChips();
 (function initDates(){ const t=new Date().toISOString().slice(0,10); $("since").value=t; $("until").value=t; })();
-$("btnClearDates").onclick=()=>{
-  $("since").value=""; $("until").value="";
-  toast("日期已清空，将处理全部收藏");
-};
 $("btnStart").onclick=()=>startJob(false);
 $("btnIncremental").onclick=()=>startJob(true);
 $("btnStop").onclick=stopJob;
@@ -850,29 +846,3 @@ document.addEventListener("click",e=>{
 
 startPolling(renderJob);
 
-/* ===================== 代理（热切换） =====================
- * 被限速时最有用：换出口不必重启服务，任务继续跑。
- * 支持留空(自动探测)、host:port、socks5://、http://、mtproto://secret@host:port、
- * mtproto://host:port?secret=...、tg://proxy?... / https://t.me/proxy?...
- * 后端会先做 testProxy 检活，通了才切换。 */
-async function loadProxyInfo(){
-  try{
-    const r=await fetch("/api/proxy"); const d=await r.json();
-    if(!d.ok) return;
-    if(d.configured) $("proxyInput").value=d.configured;
-    $("proxyNow").textContent="当前："+(d.display||"—")+(d.engine_alive?"":"（任务未运行，下次启动生效）");
-  }catch(e){}
-}
-$("btnProxy").addEventListener("click", async ()=>{
-  const v=$("proxyInput").value.trim();
-  const btn=$("btnProxy"); btn.disabled=true;
-  try{
-    const r=await fetch("/api/proxy",{method:"POST",body:JSON.stringify({proxy:v})});
-    const d=await r.json();
-    if(!d.ok){ toast(d.error||"切换失败"); return; }
-    $("proxyNow").textContent="当前："+(d.display||"—");
-    toast(d.message||"代理已切换");
-  }catch(e){ toast("切换失败："+e.message); }
-  finally{ btn.disabled=false; }
-});
-loadProxyInfo();

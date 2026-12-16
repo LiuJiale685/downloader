@@ -29,10 +29,17 @@
     <div class="right">
       <span class="pill" id="runPill">—</span>
       <button class="ghost" id="btnRefresh">刷新</button>
+      <button class="primary" id="btnNotifySave">保存并应用</button>
     </div>
   </div>
 
   <div style="padding:20px 22px 70px">
+
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+      <span class="muted" style="font-size:12px" id="notifyHint">
+        保存的是整页配置，保存后会热重启通知调度线程，无需重启服务。</span>
+      <div id="notifyResult" style="display:flex;gap:8px"></div>
+    </div>
 
     <!-- 运行状态 -->
     <section class="card">
@@ -92,11 +99,7 @@
       <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
         <button class="ghost" id="btnNotifyTest">发送测试消息</button>
         <button class="ghost" id="btnClearSecret">清除已保存密钥</button>
-        <button class="primary" id="btnNotifySave">保存并应用</button>
-        <span class="muted" style="font-size:12px" id="notifyHint">
-          保存后会热重启通知调度线程，无需重启服务。</span>
       </div>
-      <div id="notifyResult" style="margin-top:14px"></div>
     </section>
 
     <!-- 静默与节奏 -->

@@ -165,7 +165,7 @@ function setBusy(flag, hint){
   const btn = $("btnNotifySave");
   btn.disabled = flag;
   btn.textContent = flag ? "处理中…" : "保存并应用";
-  if(hint) $("notifyHint").textContent = hint;
+  $("notifyHint").textContent = hint || "保存的是整页配置，保存后会热重启通知调度线程，无需重启服务。";
 }
 
 async function loadStatus(){
