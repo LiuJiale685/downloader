@@ -816,7 +816,8 @@ class Watcher:
 
         规则：每个窗口取「最近一次已开始的窗口」，只有当它开始满 delay 分钟才判。
         未满 delay 时**不**回退到前一天的同一窗口（否则每天开机会误报一堆历史窗口）。
-        监听启动之前的窗口一律跳过——那时没在听，零命中没有意义。
+        监听启动之前、且窗口内零命中的窗口跳过——那时没在听，零命中没有意义；
+        但启动前已有真实命中的窗口仍要对账（否则进程重启会漏掉重启前最后一个窗口）。
         """
         now = self._wall()
         delay = int(self.cfg.get("reconcile_delay_min", 30))
@@ -831,8 +832,11 @@ class Watcher:
                 start -= timedelta(days=1)
             if start + timedelta(minutes=delay) > now:
                 continue  # 还没到对账时刻
-            if start < self._started_at:
-                continue  # 监听启动前的窗口：不对账、不告警
+            if start < self._started_at and self.ledger.count_hits(
+                    start, start + timedelta(minutes=delay)) == 0:
+                # 监听启动前、且窗口内零命中的窗口：不对账、不告警
+                # （启动前已有真实命中的窗口仍需对账，避免进程重启后漏账）
+                continue
             key = f"{start.date().isoformat()}@{label}"
             if self.ledger.reconcile_done(key):
                 continue

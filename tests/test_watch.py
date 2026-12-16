@@ -484,6 +484,31 @@ class ReconcileTest(TestBase):
         self.clock.wall = datetime(2026, 12, 8, 21, 0, 0)
         self.assertEqual(wr.reconcile(), [])
 
+    def test_window_before_started_at_with_hits_still_reconciled(self):
+        """重启场景：窗口早于启动时间但已有命中 → 仍要对账（不能永久漏账）。"""
+        cfg = base_cfg(windows=["23:00"], reconcile_delay_min=30)
+        self.clock.wall = datetime(2026, 12, 15, 23, 4, 0)
+        wr1, _ = self.make_watcher(cfg=cfg)
+
+        async def go():
+            await wr1.handle_new_message(CHAT, make_msg(300))
+            await wr1.flush()
+
+        self.run_async(go())
+
+        # 进程重启：新 Watcher 的 _started_at 是 23:26，晚于 23:00 窗口起点
+        self.clock.wall = datetime(2026, 12, 15, 23, 26, 46)
+        wr2, alarms = self.make_watcher(cfg=cfg)
+        self.assertEqual(alarms, [])
+
+        self.clock.wall = datetime(2026, 12, 15, 23, 31, 0)
+        self.assertEqual(wr2.reconcile(), [])
+        self.assertEqual(alarms, [])
+        with self.ledger._lock:
+            row = self.ledger.conn.execute(
+                "SELECT key FROM watch_reconcile").fetchone()
+        self.assertEqual(row["key"], "2026-12-15@23:00")
+
     def test_cross_midnight_window(self):
         """00:00 窗口跨日：次日 00:31 应能对账当天的 00:00。"""
         cfg = base_cfg(windows=["00:00"], reconcile_delay_min=30)
