@@ -1463,6 +1463,11 @@ async def execute_job(
                                             dedup_status = "exists"  # 克隆成功，等同已存在
                                             sha_hint = dup_sha
                                             info["dedup"] = True  # hash 判重命中，通知单独计数
+                                            if not it.get("remote_unique_id") and hit.get("uid"):
+                                                # 指纹命中：沿用命中行的 uid，同步写进
+                                                # 本行与 messages.jsonl，下次直接命中第 2 层
+                                                it["remote_unique_id"] = hit["uid"]
+                                                record["remote_unique_id"] = hit["uid"]
                                         # 克隆失败（跨卷/占用）落回正常下载
                                     elif branch == "archived":
                                         dedup_status = "archived"  # 内容在归档包，不落库
@@ -1527,6 +1532,10 @@ async def execute_job(
                             conn, out_dir, target, info["path"], it,
                             lock=index_lock, sha_hint=sha_hint)
                         indexed = indexed_sha is not None
+                        if indexed and it.get("remote_unique_id") \
+                                and not record.get("remote_unique_id"):
+                            # index_file 按 sha 借到 uid 时回写 item，这里同步进 messages.jsonl
+                            record["remote_unique_id"] = it["remote_unique_id"]
                         if content_dup and not overwrite and info["status"] == "downloaded":
                             # 下载完算完 sha 才发现库内已有同内容：刚下的文件已被合并成
                             # 硬链接，改判为「已存在」并计入 hash 判重（§4.8 第 5 层）。
@@ -2142,19 +2151,21 @@ async def backfill_metadata(engine, out_dir: Path, *, limit: int | None = None,
                 snapshot.write(mid, msg.raw)
                 values = (msg.width, msg.height, msg.forward_from,
                           msg.forward_from_id, msg.forward_date,
-                          msg.performer, msg.title)
+                          msg.performer, msg.title, msg.unique_id)
                 conn.execute(
                     "UPDATE files SET width=COALESCE(?,width), height=COALESCE(?,height), "
                     "forward_from=COALESCE(?,forward_from), "
                     "forward_from_id=COALESCE(?,forward_from_id), "
                     "forward_date=COALESCE(?,forward_date), "
-                    "performer=COALESCE(?,performer), title=COALESCE(?,title) "
+                    "performer=COALESCE(?,performer), title=COALESCE(?,title), "
+                    "remote_unique_id=COALESCE(?,remote_unique_id) "
                     "WHERE msg_id=?", (*values, mid))
                 rec = records.get(mid)
                 if rec is not None:
                     for key, value in zip(
                             ("width", "height", "forward_from", "forward_from_id",
-                             "forward_date", "performer", "title"), values):
+                             "forward_date", "performer", "title",
+                             "remote_unique_id"), values):
                         if value is not None:
                             rec[key] = value
                 done += 1
@@ -2177,6 +2188,8 @@ def backfill_unique_ids(out_dir, *, limit: int | None = None,
 
     无需登录、无需下载：按 msg_id 从 TDLib 原始快照里提取文件 remote.unique_id
     写回 files 表；text 行无文件，自然跳过。已非 NULL 的行不覆盖。
+    第二阶段按库内 sha 传播：同 sha 即同内容，从已知 uid 的行借给缺 uid 的行
+    （同 sha 对应多个 uid 时不可判定，跳过）。
     属于优化项（非硬前置）：历史消息多在增量水位以下，回填只为让未来新增的
     重复消息能就近命中第 2 层，回填不全也会自然落到第 3/4 层。
     """
@@ -2219,6 +2232,7 @@ def backfill_unique_ids(out_dir, *, limit: int | None = None,
         total = len(mids)
         emit("unique_backfill_start", {"total": total})
         done = skipped = 0
+        uid_map: dict[int, str] = {}
         for mid in mids:
             raw = latest.get(mid)
             uid = None
@@ -2230,14 +2244,50 @@ def backfill_unique_ids(out_dir, *, limit: int | None = None,
             if not uid:
                 skipped += 1
                 continue
+            uid_map[mid] = uid
             cur = conn.execute(
                 "UPDATE files SET remote_unique_id=? "
                 "WHERE msg_id=? AND remote_unique_id IS NULL", (uid, mid))
             done += cur.rowcount
+        # 第二阶段：库内按 sha 传播。同 sha 即同内容，但同一内容重复上传会得到不同
+        # unique_id，故仅在「同 sha 只对应一个 uid」时采用，多值视为不可判定跳过。
+        sha_rows = conn.execute(
+            "SELECT a.path, a.msg_id, "
+            "(SELECT MIN(b.remote_unique_id) FROM files b "
+            " WHERE b.sha256=a.sha256 AND b.remote_unique_id IS NOT NULL), "
+            "(SELECT COUNT(DISTINCT b.remote_unique_id) FROM files b "
+            " WHERE b.sha256=a.sha256 AND b.remote_unique_id IS NOT NULL) "
+            "FROM files a WHERE a.remote_unique_id IS NULL AND a.sha256 IS NOT NULL"
+        ).fetchall()
+        sha_filled = sha_ambiguous = 0
+        for path, mid, uid, distinct in sha_rows:
+            if not uid:
+                continue
+            if distinct > 1:
+                sha_ambiguous += 1
+                continue
+            cur = conn.execute(
+                "UPDATE files SET remote_unique_id=? "
+                "WHERE path=? AND remote_unique_id IS NULL", (uid, path))
+            sha_filled += cur.rowcount
+            if mid is not None:
+                uid_map.setdefault(int(mid), uid)
         conn.commit()
     finally:
         conn.close()
-    summary = {"total": total, "done": done, "skipped": skipped}
+    # 同步 messages.jsonl：重试任务 build_retry_items 从那里取 uid，只补空缺不覆盖
+    synced = 0
+    records = load_records(out_dir / MESSAGES_NAME)
+    for mid, uid in uid_map.items():
+        rec = records.get(mid)
+        if isinstance(rec, dict) and not rec.get("remote_unique_id"):
+            rec["remote_unique_id"] = uid
+            synced += 1
+    if synced:
+        save_records(out_dir / MESSAGES_NAME, records)
+    summary = {"total": total, "done": done, "skipped": skipped,
+               "sha_filled": sha_filled, "sha_ambiguous": sha_ambiguous,
+               "messages_synced": synced}
     emit("unique_backfill_done", summary)
     return summary
 
@@ -2409,6 +2459,12 @@ async def run(args) -> None:
 
         summary = backfill_unique_ids(out_dir, limit=args.limit, emit=uid_emit)
         print(f"完成：回填 {summary['done']} 行，跳过 {summary['skipped']} 条")
+        if summary.get("sha_filled"):
+            print(f"  按同内容 sha 传播 {summary['sha_filled']} 行")
+        if summary.get("sha_ambiguous"):
+            print(f"  同 sha 对应多个 uid、无法判定 {summary['sha_ambiguous']} 行（已跳过）")
+        if summary.get("messages_synced"):
+            print(f"  messages.jsonl 同步 {summary['messages_synced']} 条 uid")
         return
 
     cfg = load_config()

@@ -461,7 +461,17 @@ def lookup_duplicate(conn: sqlite3.Connection, item: dict) -> dict | None:
             ).fetchall()
     if not rows:
         return None
-    return {"rows": [tuple(r) for r in rows], "sha": rows[0][1]}
+    uid = uids or None
+    if not uid:
+        # 第 3 层命中：带出命中行已有的 uid，供调用方回写当前行（同内容互相传播）
+        for path, _sha, _state, _size in rows:
+            found = conn.execute(
+                "SELECT remote_unique_id FROM files WHERE path=? "
+                "AND remote_unique_id IS NOT NULL", (path,)).fetchone()
+            if found:
+                uid = found[0]
+                break
+    return {"rows": [tuple(r) for r in rows], "sha": rows[0][1], "uid": uid}
 
 
 def resolve_duplicate(conn: sqlite3.Connection, hit: dict,
@@ -559,6 +569,25 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
         if duration is None:
             old = conn.execute("SELECT duration FROM files WHERE path=?", (rel,)).fetchone()
             duration = old[0] if old else None
+        # 重试任务读不到 uid（messages.jsonl 可能没有）时，不能把库里已补好的 uid 覆盖成 NULL；
+        # 同 path 补不上就按 sha 借：同 sha 即同内容，file_unique_id 也必然相同。
+        remote_unique_id = item.get("remote_unique_id")
+        if remote_unique_id is None:
+            old = conn.execute(
+                "SELECT remote_unique_id FROM files WHERE path=? "
+                "AND remote_unique_id IS NOT NULL", (rel,)).fetchone()
+            if old is None:
+                old = conn.execute(
+                    "SELECT remote_unique_id FROM files WHERE sha256=? "
+                    "AND remote_unique_id IS NOT NULL LIMIT 1", (sha,)).fetchone()
+            remote_unique_id = old[0] if old else None
+            item["remote_unique_id"] = remote_unique_id  # 回写给调用方同步 messages.jsonl
+        if remote_unique_id:
+            # 反向回填：同内容（sha）的其他存量行若缺 uid，一并补齐
+            conn.execute(
+                "UPDATE files SET remote_unique_id=? "
+                "WHERE sha256=? AND remote_unique_id IS NULL",
+                (remote_unique_id, sha))
         conn.execute(
             "INSERT OR REPLACE INTO files(sha256,path,name,size,duration,mime,kind,msg_id,"
             "grouped_id,caption,date,mtime,indexed_at,width,height,forward_from,"
@@ -572,7 +601,7 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
                 item.get("width"), item.get("height"),
                 item.get("forward_from"), item.get("forward_from_id"),
                 item.get("forward_date"), item.get("performer"), item.get("title"),
-                item.get("remote_unique_id"),
+                remote_unique_id,
             ),
         )
         return True, link_state == "linked"
