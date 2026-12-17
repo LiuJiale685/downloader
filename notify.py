@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""钉钉通知：小时下载进度、任务完成、采集对账三条线。
+"""钉钉通知：小时下载进度、任务完成、采集对账、服务启动四条线。
 
 挂在 server.py 的常驻线程里跑（与采集监听、增量扫描同进程），配置在 config.json
 的 notify 段。优先级约定：
-  ① 「发送测试消息」最高，任何时候都能发，不受静默时段约束；
+  ① 「发送测试消息」与「服务启动通知」最高，任何时候都能发，不受静默时段约束；
   ② 静默时段（如 20:00–07:00，支持跨零点）优先级次之，其余所有通知都服从此配置；
   ③ 小时进度通知只在有活动（任务在跑或有新增内容）时发，间隔可配；
   ④ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
-  ⑤ 每个采集对账窗口发一条对账通知（命中 / 重复）。
+  ⑤ 每个采集对账窗口发一条对账通知（命中 / 重复）；
+  ⑥ 服务启动就绪时发一条启动通知（访问地址 / 媒体库 / 采集监听状态）。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
@@ -66,6 +67,7 @@ DEFAULTS = {
     "slack_min": 5,                   # 整点后多少分钟内仍补发（服务重启/短抖动）
     "on_job_done": True,              # 每个下载任务结束时发一条完成通知
     "on_reconcile": True,             # 每个采集对账窗口发一条「命中/重复」通知
+    "on_startup": True,               # 服务启动就绪时发一条启动通知
     "state_path": "",                 # 已发记录，缺省 downloads/notify_state.json
 }
 
@@ -127,6 +129,7 @@ def normalize_config(raw: dict | None) -> dict:
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["on_job_done"] = bool(cfg.get("on_job_done", True))
     cfg["on_reconcile"] = bool(cfg.get("on_reconcile", True))
+    cfg["on_startup"] = bool(cfg.get("on_startup", True))
     cfg["state_path"] = str(cfg.get("state_path") or "").strip()
     return cfg
 
@@ -435,6 +438,48 @@ def reconcile_enabled(cfg: dict) -> bool:
     return bool(cfg.get("enabled") and cfg.get("on_reconcile") and cfg.get("webhook_url"))
 
 
+def startup_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("enabled") and cfg.get("on_startup") and cfg.get("webhook_url"))
+
+
+# --------------------------------------------------------------------------- #
+# 启动通知（服务启动就绪时发一条）
+# --------------------------------------------------------------------------- #
+def build_startup(now: datetime, *, url: str | None = None,
+                  library_name: str | None = None,
+                  library_path: str | None = None,
+                  watch_state: str | None = None,
+                  cfg: dict | None = None) -> tuple[str, str]:
+    """启动通知：访问地址 + 目标媒体库 + 采集监听状态 + 当前通知节奏。"""
+    title = f"服务已启动 {now:%m-%d %H:%M}"
+    lines = [f"### {title}", ""]
+    if url:
+        lines.append(f"- 访问地址 {url}")
+    if library_name:
+        lib = f"- 媒体库 {library_name}"
+        if library_path:
+            lib += f"（{library_path}）"
+        lines.append(lib)
+    if watch_state:
+        lines.append(f"- 采集监听 {watch_state}")
+    if cfg:
+        lines += ["", "**通知设置**",
+                  f"- 小时进度 每 {cfg.get('hourly_interval_h')} 小时"
+                  f"{'（有任务/新增才发）' if cfg.get('hourly_only_when_active') else ''}",
+                  f"- 静默 {cfg.get('quiet_start')}–{cfg.get('quiet_end')}",
+                  f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}；"
+                  f"采集对账通知：{'开启' if cfg.get('on_reconcile') else '关闭'}"]
+    return title, "\n".join(lines)
+
+
+def send_startup_async(cfg: dict, **kwargs) -> bool:
+    """启动通知：服务启动就绪即发，不受静默时段限制（重启是人为操作）。"""
+    if not startup_enabled(cfg):
+        return False
+    return _send_async("notify-startup", cfg,
+                       lambda: build_startup(datetime.now(), cfg=cfg, **kwargs))
+
+
 def _bot_of(cfg: dict) -> DingTalkBot:
     return DingTalkBot(cfg["webhook_url"], cfg.get("secret") or "",
                        at_mobiles=cfg.get("at_mobiles"), at_all=cfg.get("at_all"))
@@ -652,6 +697,7 @@ def status_payload(cfg: dict | None = None, *, running: bool = False,
             "slack_min": cfg.get("slack_min"),
             "on_job_done": bool(cfg.get("on_job_done")),
             "on_reconcile": bool(cfg.get("on_reconcile")),
+            "on_startup": bool(cfg.get("on_startup")),
         },
         "running": bool(running),
         "last_error": last_error,
@@ -702,7 +748,7 @@ def merge_config_patch(body: dict, current: dict | None = None) -> dict:
     for key in ("hourly_interval_h", "slack_min"):
         if key in body:
             section[key] = body[key]
-    for key in ("on_job_done", "on_reconcile", "hourly_only_when_active"):
+    for key in ("on_job_done", "on_reconcile", "on_startup", "hourly_only_when_active"):
         if key in body:
             section[key] = bool(body[key])
     return normalize_config(section)
@@ -722,6 +768,7 @@ def send_test(cfg: dict) -> bool:
         f"{'，仅有任务/新增时发' if cfg.get('hourly_only_when_active') else ''}。",
         f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}；"
         f"采集对账通知：{'开启' if cfg.get('on_reconcile') else '关闭'}",
+        f"- 启动通知：{'开启' if cfg.get('on_startup') else '关闭'}（启动即发，不受静默限制）",
     ])
     return bot.send_markdown(title, text)
 

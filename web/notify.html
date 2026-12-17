@@ -46,7 +46,7 @@
       <div class="stats" id="stateRow"><span>加载中…</span></div>
       <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
         通知随 Web 服务同进程运行，配置保存在 <code>config.json</code> 的 <code>notify</code> 段。<br>
-        优先级：<b>发送测试消息最高</b>（任何时候都能发）；其次<b>静默时段</b>，时段内其余通知一律不发；
+        优先级：<b>发送测试消息 / 启动通知最高</b>（任何时候都能发）；其次<b>静默时段</b>，时段内其余通知一律不发；
         再次是小时进度通知与任务完成 / 采集对账通知。加签密钥留空表示不修改已保存的值。</p>
     </section>
 
@@ -93,6 +93,12 @@
           <label>采集对账通知</label>
           <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
             <input type="checkbox" id="cfgOnReconcile" style="width:auto"> 每个对账窗口推送命中/重复
+          </label>
+        </div>
+        <div class="field">
+          <label>启动通知</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;height:34px">
+            <input type="checkbox" id="cfgOnStartup" style="width:auto"> 服务启动就绪时推送
           </label>
         </div>
       </div>

@@ -41,7 +41,7 @@ try:
     import td_engine
     from td_engine import (DownloadAborted, TdError, TdFloodWait, TD_DB_DIR,  # noqa: F401
                            InstanceBusy, get_engine,
-                           mtproto_secret, mask_secret, test_proxy)
+                           test_proxy)
 except ImportError:
     sys.exit("缺少依赖，请先运行: pip install tdjson")
 
@@ -270,33 +270,13 @@ def resolve_credentials(cfg: dict, interactive: bool = True) -> tuple[int, str, 
 def parse_proxy(value: str | None) -> tuple | None:
     """把各类代理写法解析成引擎的 proxy 参数。
 
-    支持四种形状：
+    支持：
     - ``host:port`` / ``socks5://host:port`` / ``http://host:port``  → 3 元组
-    - ``mtproto://<secret>@host:port``
-    - ``mtproto://host:port?secret=<secret>``
-    - ``tg://proxy?server=&port=&secret=`` 与 ``https://t.me/proxy?...`` 链接
-    mtproto 返回 4 元组 ``("mtproto", host, port, secret_hex)``；secret 统一
-    归一成 TDLib 认的 hex。
     """
     if not value:
         return None
-    from urllib.parse import parse_qs, urlparse
 
     raw = value.strip()
-    low = raw.lower()
-    if low.startswith(("tg://proxy", "https://t.me/proxy", "http://t.me/proxy")):
-        q = parse_qs(urlparse(raw).query)
-        server = (q.get("server") or [""])[0].strip()
-        port = (q.get("port") or [""])[0].strip()
-        secret = (q.get("secret") or [""])[0]
-        if not server or not port.isdigit():
-            raise SystemExit("t.me 代理链接缺少 server/port，链接可能不完整")
-        try:
-            secret_hex = mtproto_secret(secret)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        return ("mtproto", server, int(port), secret_hex)
-
     scheme = "socks5"
     if "://" in raw:
         scheme, raw = raw.split("://", 1)
@@ -307,25 +287,8 @@ def parse_proxy(value: str | None) -> tuple | None:
         kind = "socks5"
     elif scheme == "socks4":
         kind = "socks4"
-    elif scheme in ("mtproto", "mtproxy", "mt"):
-        kind = "mtproto"
     else:
-        raise SystemExit(f"不支持的代理协议: {scheme}（可用 socks5 / http / mtproto）")
-    if kind == "mtproto":
-        secret = ""
-        if "?" in raw:
-            raw, _, query = raw.partition("?")
-            secret = (parse_qs(query).get("secret") or [""])[0]
-        if "@" in raw:  # secret 写在前面的形式：mtproto://<secret>@host:port
-            secret, _, raw = raw.rpartition("@")
-        host, _, port = raw.rpartition(":")
-        if not host or not port.isdigit():
-            raise SystemExit("代理格式应为 host:port，例如 mtproto://<secret>@1.2.3.4:443")
-        try:
-            secret_hex = mtproto_secret(secret)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        return ("mtproto", host, int(port), secret_hex)
+        raise SystemExit(f"不支持的代理协议: {scheme}（可用 socks5 / http）")
     host, _, port = raw.rpartition(":")
     if not host or not port.isdigit():
         raise SystemExit("代理格式应为 host:port，例如 127.0.0.1:7890")
@@ -333,11 +296,9 @@ def parse_proxy(value: str | None) -> tuple | None:
 
 
 def proxy_display(proxy: tuple | None) -> str:
-    """人看的代理描述；mtproto 的 secret 只露前几位。"""
+    """人看的代理描述。"""
     if not proxy:
         return "直连"
-    if len(proxy) > 3:
-        return f"mtproto://{proxy[1]}:{proxy[2]} (secret {mask_secret(proxy[3])})"
     return f"{proxy[0]}://{proxy[1]}:{proxy[2]}"
 
 
@@ -1547,9 +1508,17 @@ async def execute_job(
 
                     record["file"] = info
                     if info["status"] in ("exists", "downloaded"):
-                        indexed_sha = await index_file(conn, out_dir, target, info["path"], it,
-                                                       lock=index_lock, sha_hint=sha_hint)
+                        indexed_sha, content_dup = await index_file(
+                            conn, out_dir, target, info["path"], it,
+                            lock=index_lock, sha_hint=sha_hint)
                         indexed = indexed_sha is not None
+                        if content_dup and not overwrite and info["status"] == "downloaded":
+                            # 下载完算完 sha 才发现库内已有同内容：刚下的文件已被合并成
+                            # 硬链接，改判为「已存在」并计入 hash 判重（§4.8 第 5 层）。
+                            # 只是统计口径修正，记录仍按本 msg_id 保留。
+                            info["status"] = "exists"
+                            info["dedup"] = True
+                            counter_key = "skipped"
                         if indexed_sha and msg is not None:
                             # 缩略图跟着库走：媒体文件以后迁走，浏览页仍能看个大概。
                             # 只落盘不记账——B 库的 thumb_state 三列归媒体端独占
@@ -2589,8 +2558,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--incremental", action="store_true",
                         help="增量扫描：从新到旧扫，追平上次已入库的最大消息即停，"
                              "只处理新消息，用于转发进收藏后的定期入库")
-    parser.add_argument("--proxy", help="代理：host:port、socks5://host:port、http://host:port、"
-                                        "mtproto://<secret>@host:port，或 t.me/proxy 链接（默认自动探测）")
+    parser.add_argument("--proxy", help="代理：host:port、socks5://host:port、http://host:port"
+                                        "（默认自动探测）")
     parser.add_argument("--test-proxy", action="store_true",
                         help="只做代理检活（TDLib testProxy），通过后继续下载")
     parser.add_argument("--no-auto-proxy", action="store_true", help="禁用代理自动探测")

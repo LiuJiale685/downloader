@@ -477,91 +477,19 @@ def thumb_file_id(content: dict) -> int | None:
     return ((size or {}).get("photo") or {}).get("id")
 
 
-MT_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
-
-
-def _mt_secret_ok(hexed: str) -> bool:
-    """TDLib 1.8.71 实测只认这三种形状（其余一律 Unsupported proxy secret）：
-
-    - 32 字符：普通 MTProto（16 字节）；
-    - 34 字符且以 dd 开头：fake TLS（17 字节，域名内嵌在 TLS SNI）；
-    - 长于 34 且以 ee 开头：ee 形式（17 字节 secret + 十六进制域名后缀）。
-    dd 带域名后缀会被 TDLib 拒绝，所以不能自作主张把 ee 改成 dd。
-    """
-    if not hexed or len(hexed) % 2 or not MT_HEX_RE.match(hexed):
-        return False
-    if len(hexed) == 32:
-        return True
-    if len(hexed) == 34:
-        return hexed.lower().startswith("dd")
-    return len(hexed) > 34 and hexed.lower().startswith("ee")
-
-
-def mtproto_secret(secret: str | bytes) -> str:
-    """把 MTProto 代理 secret 归一成 TDLib 要的 hex 字符串。
-
-    支持：16/17 字节 hex、t.me 链接里的 base64url（可无 padding）、原始 bytes。
-    也接受长于 34 字符的 ee 形式（secret + 域名后缀），原样透传给 TDLib。
-    形状不合法抛 ValueError，避免把错的东西塞给 TDLib 后只换来一句
-    “Unsupported proxy secret”。
-    """
-    if isinstance(secret, (bytes, bytearray)):
-        candidates = [bytes(secret).hex()]
-    else:
-        text = (secret or "").strip()
-        if not text:
-            raise ValueError("mtproto 代理缺少 secret")
-        candidates = []
-        if MT_HEX_RE.match(text):
-            candidates.append(text.lower())
-        import base64
-        padded = text + "=" * (-len(text) % 4)
-        try:
-            candidates.append(base64.urlsafe_b64decode(padded).hex())
-        except Exception:
-            pass
-    for cand in candidates:
-        if _mt_secret_ok(cand):
-            return cand
-    shown = secret if isinstance(secret, str) else "<bytes>"
-    raise ValueError(
-        f"无法识别的 mtproto secret（{shown!r}）：需要 32 位十六进制（16 字节）、"
-        "dd 开头的 34 位（fake TLS），或 t.me 链接里的 base64 形式")
-
-
-
-def mask_secret(secret: str | None, keep: int = 6) -> str:
-    """日志/界面里只露 secret 的头几位。"""
-    if not secret:
-        return ""
-    s = str(secret)
-    return s[:keep] + "…" if len(s) > keep + 2 else s[:2] + "…"
-
-
 def _proxy_request(proxy: tuple | None) -> dict | None:
     """把代理元组转成新版嵌套 addProxy 请求。
 
-    形状：('socks5', host, port) / ('http', host, port)
-    / ('mtproto', host, port, secret_hex)。返回 None 表示无需代理；
-    socks4 不被 TDLib 支持，直接报错。
+    形状：('socks5', host, port) / ('http', host, port)。
+    返回 None 表示无需代理；socks4 不被 TDLib 支持，直接报错。
     """
     if not proxy:
         return None
     kind, host, port = proxy[0], proxy[1], proxy[2]
     if kind == "socks4":
-        raise SystemExit("TDLib 不支持 socks4 代理，请改用 socks5 / http / mtproto")
+        raise SystemExit("TDLib 不支持 socks4 代理，请改用 socks5 / http")
     if kind == "socks5":
         ptype = {"@type": "proxyTypeSocks5", "username": "", "password": ""}
-    elif kind in ("mtproto", "mtproxy"):
-        # MTProto 代理：TDLib 直接与代理服务器讲 MTProto，secret 必须是 hex。
-        # 与 socks5/http 的差别在于——流量出口是代理服务器自己的 IP，不经过
-        # 机场的隧道，所以绕开“按出口做的 Telegram 限速”。
-        secret = proxy[3] if len(proxy) > 3 else ""
-        try:
-            secret_hex = mtproto_secret(secret)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        ptype = {"@type": "proxyTypeMtproto", "secret": secret_hex}
     else:
         ptype = {"@type": "proxyTypeHttp", "username": "", "password": "",
                  "http_only": False}
@@ -578,13 +506,13 @@ def test_proxy(proxy: tuple | None, dc_id: int = 2,
     """用 TDLib 的 testProxy 预检代理能否走到指定 DC（默认 DC2）。
 
     不需要登录、不碰 tdlib_db，因此可以在服务运行期间单独跑，用来在切换
-    代理前先确认“这个 MTProto 代理到底通不通”，而不是改完配置才发现报错。
+    代理前先确认“这个代理到底通不通”，而不是改完配置才发现报错。
     返回 (是否连通, 说明文字)。
     """
     if not proxy:
         return True, "未使用代理"
     kind = proxy[0]
-    if kind not in ("socks5", "http", "mtproto", "mtproxy"):
+    if kind not in ("socks5", "http"):
         return False, f"testProxy 不支持 {kind}"
     req = _proxy_request(proxy)
     if req is None:

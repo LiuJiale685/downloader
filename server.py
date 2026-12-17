@@ -635,7 +635,8 @@ def start_notify_scheduler() -> dict:
           f"{'（有任务/新增才发）' if cfg.get('hourly_only_when_active') else ''}，"
           f"静默 {cfg['quiet_start']}–{cfg['quiet_end']}，"
           f"任务完成通知{'开启' if cfg.get('on_job_done') else '关闭'}，"
-          f"采集对账通知{'开启' if cfg.get('on_reconcile') else '关闭'}")
+          f"采集对账通知{'开启' if cfg.get('on_reconcile') else '关闭'}，"
+          f"启动通知{'开启' if cfg.get('on_startup') else '关闭'}")
     return _notify_snapshot()
 
 
@@ -656,6 +657,28 @@ def reload_notify_scheduler() -> dict:
     """配置保存后热重启调度线程（配置禁用时只停不起）。"""
     stop_notify_scheduler()
     return start_notify_scheduler()
+
+
+def notify_startup(url: str, target_lib: dict | None) -> None:
+    """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。"""
+    cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+    if not notify_mod.startup_enabled(cfg):
+        return
+    snap = _listener_snapshot()
+    if snap.get("running"):
+        watch_state = "运行中"
+    elif snap.get("error"):
+        watch_state = f"未启动（{snap['error']}）"
+    else:
+        watch_state = "未启用"
+    try:
+        notify_mod.send_startup_async(
+            cfg, url=url,
+            library_name=(target_lib or {}).get("name"),
+            library_path=(target_lib or {}).get("path"),
+            watch_state=watch_state)
+    except Exception as exc:  # 通知失败绝不影响服务启动
+        print(f"  ! 启动通知发送失败：{exc}")
 
 
 def notify_status() -> dict:
@@ -2423,6 +2446,7 @@ def main() -> None:
     # 监听器只把资源转发进收藏；入库由对账回调在每次对账后跑一次增量扫描。
     start_watch_listener()
     start_notify_scheduler()
+    notify_startup(url, target_lib)
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

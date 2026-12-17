@@ -385,13 +385,18 @@ def open_a_db(path: Path) -> sqlite3.Connection:
 
 
 def _link_duplicate(conn: sqlite3.Connection, out_dir: Path, target: Path,
-                    rel: str, sha: str) -> bool:
+                    rel: str, sha: str) -> str:
     """库内已有同哈希文件时，把 target 换成指向它的硬链接，磁盘只保留一份数据。
 
     保留规则（借鉴 compress_archive/dedup_clean 的“保留一份”思路）：保留最早入库的
     那条消息路径（msg_id 最小），当前文件改建成它的硬链接。
     先建临时链接再删原文件，任何一步失败都保持独立副本，不会丢数据。
     硬链接只支持同卷（NTFS/ReFS），FAT32/exFAT/网络盘会失败并退化为保留副本。
+
+    返回三态，用于把「下载完才发现是同内容」反馈到统计：
+      - "linked" → 本次新建了硬链接，该文件其实是库内已有内容的重复
+      - "same"   → 磁盘上本来就是同一 inode（重试同路径），不算新增重复
+      - "none"   → 无可复用源或链接失败，保持独立副本
     """
     rows = conn.execute(
         "SELECT path FROM files WHERE sha256=? AND path<>? ORDER BY msg_id LIMIT 20",
@@ -404,15 +409,15 @@ def _link_duplicate(conn: sqlite3.Connection, out_dir: Path, target: Path,
             if not source.is_file():
                 continue  # 源文件被手工删掉了，换下一条记录
             if target.stat().st_ino == source.stat().st_ino:
-                return False  # 已经是同一份数据的硬链接
+                return "same"  # 已经是同一份数据的硬链接
             os.link(source, tmp)
             target.unlink()
             tmp.replace(target)
-            return True
+            return "linked"
         except OSError:
             tmp.unlink(missing_ok=True)
-            return False
-    return False
+            return "none"
+    return "none"
 
 
 # 参与指纹判重的 kind（贴纸退出：name/duration/宽高全 NULL，仅 kind+size 碰撞即错库）
@@ -515,11 +520,13 @@ def _clone_as(target: Path, source: Path) -> bool:
 
 async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel: str,
                      item: dict, lock: asyncio.Lock | None = None,
-                     sha_hint: str | None = None) -> str | None:
+                     sha_hint: str | None = None) -> tuple[str | None, bool]:
     """按内容哈希入库，并在库内用硬链接复用相同内容。
 
-    返回内容 sha256（入库成功）或 None（文件读不到/写入失败），
-    调用方可用它生成按内容去重的缩略图文件名。
+    返回 (内容 sha256, 是否内容重复)：
+      - sha 为 None 表示文件读不到/写入失败；
+      - 内容重复为 True 表示本条是下载完算完 sha 后才发现库内已有同内容，
+        刚下的文件已被 _link_duplicate 合并成硬链接（可反馈到判重统计）。
 
     sha_hint：已知内容 sha（判重克隆分支），传了就不必全文件重读哈希。
 
@@ -528,7 +535,7 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
     try:
         stat = target.stat()
     except OSError:
-        return None
+        return None, False
 
     row = conn.execute(
         "SELECT sha256 FROM files WHERE path=? AND size=? AND mtime=?",
@@ -541,12 +548,12 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
     else:
         sha = await asyncio.to_thread(sha256_file, target)
 
-    async def write() -> bool:
-        _link_duplicate(conn, out_dir, target, rel, sha)
+    async def write() -> tuple[bool, bool]:
+        link_state = _link_duplicate(conn, out_dir, target, rel, sha)
         try:  # 硬链接后 mtime 变成源文件的，重新取一次用于下次复用哈希
             final = target.stat()
         except OSError:
-            return False
+            return False, False
         # 重试/补缩略图等场景条目可能没带时长，保留索引里已有的值
         duration = item.get("duration")
         if duration is None:
@@ -568,14 +575,14 @@ async def index_file(conn: sqlite3.Connection, out_dir: Path, target: Path, rel:
                 item.get("remote_unique_id"),
             ),
         )
-        return True
+        return True, link_state == "linked"
 
     if lock is None:
-        ok = await write()
+        ok, dup = await write()
     else:
         async with lock:
-            ok = await write()
-    return sha if ok else None
+            ok, dup = await write()
+    return (sha, dup) if ok else (None, False)
 
 
 def index_text(conn: sqlite3.Connection, item: dict) -> None:

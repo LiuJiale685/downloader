@@ -21,6 +21,7 @@ function fillForm(cfg){
   $("cfgAtAll").checked = !!cfg.at_all;
   $("cfgOnJobDone").checked = !!cfg.on_job_done;
   $("cfgOnReconcile").checked = !!cfg.on_reconcile;
+  $("cfgOnStartup").checked = !!cfg.on_startup;
   $("cfgQuietStart").value = cfg.quiet_start || "";
   $("cfgQuietEnd").value = cfg.quiet_end || "";
   $("cfgInterval").value = cfg.hourly_interval_h;
@@ -51,6 +52,9 @@ function renderStatus(d){
   bits.push(cfg.on_reconcile
     ? `<span class="pill ok">采集对账通知：开</span>`
     : `<span class="pill">采集对账通知：关</span>`);
+  bits.push(cfg.on_startup
+    ? `<span class="pill ok">启动通知：开</span>`
+    : `<span class="pill">启动通知：关</span>`);
   bits.push(`<span class="muted">小时通知 每 ${cfg.hourly_interval_h} 小时</span>`);
   bits.push(`<span class="muted">静默 ${cfg.quiet_start}–${cfg.quiet_end}</span>`);
   if(d.last_error) bits.push(`<span class="pill err" title="${escapeHtml(d.last_error)}">上次发送失败</span>`);
@@ -72,6 +76,7 @@ function renderStatus(d){
     ["补发窗口", `${cfg.slack_min} 分钟`],
     ["任务完成通知", cfg.on_job_done ? "开启" : "关闭"],
     ["采集对账通知", cfg.on_reconcile ? "开启" : "关闭"],
+    ["启动通知", cfg.on_startup ? "开启" : "关闭"],
   ];
   $("summaryRow").innerHTML = statBits(summary);
 
@@ -88,6 +93,7 @@ function payload(){
     at_all: $("cfgAtAll").checked,
     on_job_done: $("cfgOnJobDone").checked,
     on_reconcile: $("cfgOnReconcile").checked,
+    on_startup: $("cfgOnStartup").checked,
     quiet_start: $("cfgQuietStart").value,
     quiet_end: $("cfgQuietEnd").value,
     hourly_interval_h: $("cfgInterval").value,
@@ -182,8 +188,8 @@ function init(){
   $("btnNotifyTest").onclick = sendTest;
   $("btnClearSecret").onclick = clearSecret;
   ["cfgEnabled","cfgWebhook","cfgSecret","cfgMobiles","cfgAtAll","cfgOnJobDone",
-   "cfgOnReconcile","cfgQuietStart","cfgQuietEnd","cfgInterval","cfgOnlyActive",
-   "cfgSlackMin"].forEach(id => {
+   "cfgOnReconcile","cfgOnStartup","cfgQuietStart","cfgQuietEnd","cfgInterval",
+   "cfgOnlyActive","cfgSlackMin"].forEach(id => {
     $(id).addEventListener("input", () => { nv.filled = true; });
     $(id).addEventListener("change", () => { nv.filled = true; });
   });

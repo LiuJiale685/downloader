@@ -68,62 +68,21 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(t.parse_proxy("http://127.0.0.1:8080"), ("http", "127.0.0.1", 8080))
         self.assertIsNone(t.parse_proxy(None))
 
-    def test_parse_mtproto_forms(self):
-        plain = "a" * 32
-        self.assertEqual(t.parse_proxy(f"mtproto://{plain}@1.2.3.4:443"),
-                         ("mtproto", "1.2.3.4", 443, plain))
-        self.assertEqual(t.parse_proxy(f"mtproto://1.2.3.4:443?secret={plain}"),
-                         ("mtproto", "1.2.3.4", 443, plain))
-        fake_tls = "dd" + "ab" * 16
-        self.assertEqual(t.parse_proxy(f"mtproto://{fake_tls}@1.2.3.4:8443")[3], fake_tls)
-
-    def test_parse_tme_link(self):
-        link = ("https://t.me/proxy?server=zephyr.example.xyz&port=8443"
-                "&secret=" + "ee" + "d8e23b55798e53b64877d42e6ef94a3f"
-                "64726976652e676f6f676c652e636f6d")
-        p = t.parse_proxy(link)
-        self.assertEqual(p[:3], ("mtproto", "zephyr.example.xyz", 8443))
-        # ee 形式（secret + 域名后缀）必须原样透传，不能改成 dd
-        self.assertTrue(p[3].startswith("ee"))
-        self.assertEqual(len(p[3]), 66)
-        self.assertEqual(t.parse_proxy(
-            "tg://proxy?server=1.2.3.4&port=443&secret=" + "ab" * 16),
-            ("mtproto", "1.2.3.4", 443, "ab" * 16))
-
-    def test_parse_mtproto_base64_secret(self):
-        # t.me 链接里常见 base64url（无 padding）secret，解出 17 字节 dd 形式
-        import base64
-        raw = bytes.fromhex("dd" + "ab" * 16)
-        b64 = base64.urlsafe_b64encode(raw).decode().rstrip("=")
-        p = t.parse_proxy(f"mtproto://{b64}@5.6.7.8:443")
-        self.assertEqual(p[3], "dd" + "ab" * 16)
-
-    def test_bad_secret_rejected(self):
-        for bad in ("mtproto://1.2.3.4:443",                    # 没 secret
-                    "mtproto://zz@1.2.3.4:443",                 # 非 hex 非 base64
-                    "mtproto://" + "ab" * 15 + "@1.2.3.4:443",   # 15 字节
-                    "mtproto://" + "ab" * 20 + "@1.2.3.4:443"):  # 20 字节且非 ee
+    def test_unsupported_scheme_rejected(self):
+        for bad in ("mtproto://" + "ab" * 16 + "@1.2.3.4:443",
+                    "tg://proxy?server=1.2.3.4&port=443&secret=" + "ab" * 16):
             with self.assertRaises(SystemExit):
                 t.parse_proxy(bad)
         self.assertEqual(t.parse_proxy("socks4://1.2.3.4:1080")[0], "socks4")
 
     def test_proxy_request_shape(self):
-        plain = "ab" * 16
-        req = td._proxy_request(("mtproto", "1.2.3.4", 443, plain))
-        self.assertEqual(req["@type"], "addProxy")
-        self.assertTrue(req["enable"])
-        ptype = req["proxy"]["type"]
-        self.assertEqual(ptype, {"@type": "proxyTypeMtproto", "secret": plain})
-        self.assertEqual(req["proxy"]["server"], "1.2.3.4")
-        self.assertEqual(req["proxy"]["port"], 443)
-        # 原有两种不能被改坏
         self.assertEqual(td._proxy_request(("socks5", "h", 1))["proxy"]["type"]["@type"],
                          "proxyTypeSocks5")
         self.assertEqual(td._proxy_request(("http", "h", 1))["proxy"]["type"]["@type"],
                          "proxyTypeHttp")
         self.assertIsNone(td._proxy_request(None))
         with self.assertRaises(SystemExit):
-            td._proxy_request(("mtproto", "1.2.3.4", 443, ""))
+            td._proxy_request(("socks4", "h", 1))
 
     def test_probe_uses_engine_channel(self):
         """有引擎时必须借它的接收线程，不许另开客户端（否则 TDLib 直接崩进程）。"""
@@ -139,12 +98,12 @@ class ProxyTest(unittest.TestCase):
         with mock.patch.object(td, "current_engine", return_value=fake), \
                 mock.patch.object(td.tdjson, "td_create_client_id",
                                   side_effect=AssertionError("不该另开客户端")):
-            ok, msg = td.test_proxy(("mtproto", "1.2.3.4", 443, "ab" * 16))
+            ok, msg = td.test_proxy(("socks5", "1.2.3.4", 443))
         self.assertTrue(ok, msg)
         sent = fake.calls[0]
         self.assertEqual(sent["@type"], "testProxy")
         self.assertEqual(sent["proxy"]["type"],
-                         {"@type": "proxyTypeMtproto", "secret": "ab" * 16})
+                         {"@type": "proxyTypeSocks5", "username": "", "password": ""})
 
     def test_probe_reports_engine_error(self):
         class BadEngine:
@@ -152,7 +111,7 @@ class ProxyTest(unittest.TestCase):
                 raise td.TdError(400, "Timeout expired")
 
         with mock.patch.object(td, "current_engine", return_value=BadEngine()):
-            ok, msg = td.test_proxy(("mtproto", "1.2.3.4", 443, "ab" * 16))
+            ok, msg = td.test_proxy(("socks5", "1.2.3.4", 443))
         self.assertFalse(ok)
         self.assertIn("Timeout", msg)
 
@@ -161,22 +120,13 @@ class ProxyTest(unittest.TestCase):
         eng = object.__new__(td.TDEngine)   # 绕过 __init__，避免抢 tdlib_db 锁
         eng._proxy, eng._proxy_gen = None, 0
         eng._send_raw = sent.append
-        eng.set_proxy(("mtproto", "1.2.3.4", 443, "ab" * 16))
-        self.assertEqual(eng.proxy[0], "mtproto")
+        eng.set_proxy(("socks5", "1.2.3.4", 443))
+        self.assertEqual(eng.proxy[0], "socks5")
         self.assertEqual(eng._proxy_gen, 1, "换代号要 +1，在传的下载据此重试")
         self.assertEqual(sent[-1]["@type"], "addProxy")
         eng.set_proxy(None)
         self.assertEqual(eng._proxy_gen, 2)
         self.assertEqual(sent[-1], {"@type": "disableProxy"})
-
-    def test_secret_normalisation(self):
-        self.assertEqual(td.mtproto_secret("AB" * 16), "ab" * 16)
-        self.assertEqual(td.mtproto_secret("dd" + "AB" * 16), "dd" + "ab" * 16)
-        self.assertEqual(td.mtproto_secret(bytes.fromhex("ab" * 16)), "ab" * 16)
-        with self.assertRaises(ValueError):
-            td.mtproto_secret("ee" + "ab" * 16)  # 34 位 ee 不是 TDLib 认的形状
-        self.assertTrue(td.mask_secret("abcdef123456").startswith("abcdef"))
-        self.assertNotIn("123456", td.mask_secret("abcdef123456", keep=3))
 
 
 class TransientErrorTest(unittest.TestCase):
@@ -1093,7 +1043,10 @@ class _FakeEngine:
         return {m.id: m for m in self.msgs if m.id in want}
 
     async def download_file(self, msg, target, on_progress=None, should_abort=None):
-        data = b"x" * (msg.file.size or 0)
+        # 内容随 msg.id 变化：内容哈希是第 5 层判重依据，同内容会被判为重复
+        size = msg.file.size or 0
+        seed = f"msg-{msg.id};".encode()
+        data = (seed * (size // len(seed) + 1))[:size] if size else b""
         target.write_bytes(data)
         if on_progress:
             on_progress(len(data), len(data))
@@ -1731,6 +1684,23 @@ class DedupTestBase(unittest.IsolatedAsyncioTestCase):
         return await t.execute_job(
             self._engine(msgs), self.out_dir, emit=lambda *a: None, **kwargs)
 
+    async def _run_with_content(self, msgs, data: bytes, **kwargs):
+        """和 _run 一样，但下载出来的文件内容固定为 data（用于第 5 层 sha 判重）。"""
+        outer = self
+
+        class _FixedEngine(_FakeEngine):
+            async def download_file(self, msg, target, on_progress=None, should_abort=None):
+                outer.downloads += 1
+                target.write_bytes(data)
+                if on_progress:
+                    on_progress(len(data), len(data))
+                return len(data)
+
+        kwargs.setdefault("only", {"photo"})
+        kwargs.setdefault("retry_failed", False)
+        return await t.execute_job(
+            _FixedEngine(msgs), self.out_dir, emit=lambda *a: None, **kwargs)
+
     def _row(self, path):
         # 入库路径用 os 原生分隔符（Windows 为反斜杠），两种写法都查一遍
         p = str(Path(path))
@@ -1858,6 +1828,51 @@ class DedupFlowTest(DedupTestBase):
         summary = await self._run([msg], overwrite=True)
         self.assertEqual(self.downloads, 1, "overwrite 必须真下载")
         self.assertEqual(summary["downloaded"], 1)
+
+    async def test_sha_hit_after_download_counts_as_dedup(self):
+        # 第 5 层：uid/指纹都没命中（真下载了），但下载完算出的 sha 与库内已有内容相同
+        # → 合并成硬链接、改判 exists 并计入 deduped
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        data = b"same-content-by-bytes"
+        sha = hashlib.sha256(data).hexdigest()
+        self._seed(mid=100, path="media/2026/01/100_a.jpg", sha=sha,
+                   size=len(data), make_file=True)
+        msg = _FakeMsg(101, base, "b.jpg", len(data), unique_id="U2")
+        summary = await self._run_with_content([msg], data)
+        self.assertEqual(self.downloads, 1, "前四层都不命中 → 必须真下载")
+        self.assertEqual(summary["downloaded"], 0, "内容重复应改判为已存在")
+        self.assertEqual(summary["skipped"], 1)
+        self.assertEqual(summary["deduped"], 1, "下载后 sha 命中应计入 hash 判重")
+        row = self._row("media/2026/01/101_b.jpg")
+        self.assertIsNotNone(row, "改判后记录仍按本 msg_id 保留")
+        self.assertEqual(row[0], sha)
+        self.assertEqual(
+            (self.out_dir / "media/2026/01/100_a.jpg").stat().st_ino,
+            (self.out_dir / "media/2026/01/101_b.jpg").stat().st_ino,
+            "同内容应在磁盘上合并成同一 inode")
+
+    async def test_sha_miss_stays_downloaded(self):
+        # 内容不同 → 保持 downloaded，不计入判重
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        data = b"brand-new-content"
+        self._seed(mid=100, path="media/2026/01/100_a.jpg", sha="9" * 64,
+                   size=len(data), make_file=True)
+        msg = _FakeMsg(101, base, "b.jpg", len(data), unique_id="U2")
+        summary = await self._run_with_content([msg], data)
+        self.assertEqual(summary["downloaded"], 1)
+        self.assertEqual(summary["deduped"], 0)
+
+    async def test_sha_hit_ignored_on_overwrite(self):
+        # overwrite 时用户主动重下，即便内容重复也不得改判成 exists
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        data = b"overwrite-same-content"
+        sha = hashlib.sha256(data).hexdigest()
+        self._seed(mid=100, path="media/2026/01/100_a.jpg", sha=sha,
+                   size=len(data), make_file=True)
+        msg = _FakeMsg(101, base, "b.jpg", len(data), unique_id="U2")
+        summary = await self._run_with_content([msg], data, overwrite=True)
+        self.assertEqual(summary["downloaded"], 1, "overwrite 不改判")
+        self.assertEqual(summary["deduped"], 0)
 
     async def test_clone_uses_sha_hint_without_rehash(self):
         # 克隆分支的 sha_hint：index_file 不应重读全文件哈希
