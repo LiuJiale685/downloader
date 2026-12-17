@@ -34,7 +34,33 @@ except ImportError:
     raise SystemExit("缺少依赖，请先运行: pip install tdjson")
 
 TD_DB_DIR = Path(__file__).resolve().parent / "tdlib_db"
-TD_FILES_DIR = TD_DB_DIR / "files"
+TD_FILES_DIR = TD_DB_DIR / "files"  # 未配置 cache_dir 时的默认文件缓存目录
+
+# 运行期生效的文件缓存目录（TDLib 的 files_directory）。
+# 只放下载中转文件，登录态/消息库仍在 TD_DB_DIR；换目录要重建 TDLib 实例，
+# 因此只在进程启动时由 set_cache_dir 设定一次，运行中改了要重启服务才生效。
+_CACHE_DIR: Path | None = None
+
+
+def set_cache_dir(path) -> Path:
+    """设定文件缓存目录（空值回落到默认 TD_FILES_DIR），返回生效路径。"""
+    global _CACHE_DIR
+    raw = str(path).strip() if path else ""
+    _CACHE_DIR = Path(raw).expanduser().resolve() if raw else None
+    return cache_dir()
+
+
+def cache_dir() -> Path:
+    """当前生效的文件缓存目录。
+
+    引擎已创建时以它启动时定型的目录为准（运行中改配置不影响本次运行）。
+    """
+    eng = current_engine()
+    if eng is not None:
+        return eng.files_dir
+    return _CACHE_DIR or TD_FILES_DIR
+
+
 # 跨进程互斥锁文件（优化方案 C3）；放在 db 目录里，跟着库一起搬
 LOCK_FILE_NAME = ".engine.lock"
 # testProxy 预检用的 @extra 标记，避免和引擎里其他请求的应答混淆
@@ -561,10 +587,13 @@ class TDEngine:
     """进程内唯一的 TDLib 实例封装。用 get_engine() 获取。"""
 
     def __init__(self, api_id: int, api_hash: str, proxy: tuple | None = None,
-                 db_dir: Path = TD_DB_DIR) -> None:
+                 db_dir: Path = TD_DB_DIR, files_dir: Path | None = None) -> None:
         self._db_dir = Path(db_dir)
-        self._files_dir = self._db_dir / "files"
+        # files_directory 可与 database_directory 分离：缓存挪到下载盘后，
+        # 下完是同盘 rename（os.replace），不再跨盘整文件拷贝。
+        self._files_dir = Path(files_dir) if files_dir else self._db_dir / "files"
         self._db_dir.mkdir(parents=True, exist_ok=True)
+        self._files_dir.mkdir(parents=True, exist_ok=True)
         self._api_id = int(api_id)
         self._api_hash = api_hash
         self._proxy = proxy
@@ -1130,6 +1159,11 @@ class TDEngine:
     def proxy(self) -> tuple | None:
         return self._proxy
 
+    @property
+    def files_dir(self) -> Path:
+        """本实例实际使用的文件缓存目录（启动时定型，运行中不可改）。"""
+        return self._files_dir
+
 
 # ---------------------------------------------------------------------- #
 # 模块级单例
@@ -1138,12 +1172,14 @@ _ENGINE: TDEngine | None = None
 _ENGINE_LOCK = threading.Lock()
 
 
-def get_engine(api_id: int, api_hash: str, proxy: tuple | None = None) -> TDEngine:
+def get_engine(api_id: int, api_hash: str, proxy: tuple | None = None,
+               files_dir: Path | None = None) -> TDEngine:
     """获取进程内唯一 TDEngine 实例（懒创建）。"""
     global _ENGINE
     with _ENGINE_LOCK:
         if _ENGINE is None or _ENGINE._closed:
-            _ENGINE = TDEngine(api_id, api_hash, proxy)
+            _ENGINE = TDEngine(api_id, api_hash, proxy,
+                               files_dir=files_dir or cache_dir())
         return _ENGINE
 
 

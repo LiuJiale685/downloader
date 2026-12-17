@@ -1390,6 +1390,21 @@ def parse_job_params(params: dict, cfg: dict | None = None) -> dict:
     return {"concurrency": concurrency, **download, "fail_action": fail_action}
 
 
+def _cache_dir_info(cfg: dict) -> dict:
+    """文件缓存目录的当前值与生效值（供下载页展示/编辑）。"""
+    configured = ((cfg or {}).get("download") or {}).get("cache_dir") or ""
+    engine = td_engine.current_engine()
+    # 引擎活着时以它启动时定型的目录为准（改配置也不会影响本次运行）
+    effective = str(engine.files_dir) if engine is not None else str(td_engine.cache_dir())
+    return {
+        "configured": configured,
+        "effective": effective,
+        "default": str(td_engine.TD_FILES_DIR),
+        "db_dir": str(td_engine.TD_DB_DIR),
+        "engine_alive": engine is not None,
+    }
+
+
 def _task_set_params(task_id: str | None, updates: dict) -> None:
     """运行中调整参数时写回任务快照，保证「继续」沿用改动后的值。"""
     if not task_id or not updates:
@@ -1882,7 +1897,8 @@ class Handler(BaseHTTPRequestHandler):
                 with JOB.lock:
                     current = {"stall_timeout": JOB.stall_timeout,
                                "max_attempts": JOB.max_attempts}
-            self.send_json({"ok": True, **current})
+            self.send_json({"ok": True, **current,
+                            "cache_dir": _cache_dir_info(cfg)})
             return
         if path == "/api/libraries":
             self.send_json({"ok": True, **library_snapshot()})
@@ -2275,6 +2291,40 @@ class Handler(BaseHTTPRequestHandler):
                 "message": "已立即生效" if applied else "任务未运行，下次启动生效",
             })
             return
+        if path == "/api/download/cache":
+            body = self.read_json()
+            cfg = t.load_config()
+            section = dict(cfg.get("download") or {})
+            raw = str(body.get("cache_dir") or "").strip()
+            if raw:
+                try:
+                    target = Path(raw).expanduser()
+                    target.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    self.send_error_json(f"目录不可用：{exc}")
+                    return
+                if not os.access(target, os.W_OK):
+                    self.send_error_json("目录不可写，请检查权限")
+                    return
+                section["cache_dir"] = str(target.resolve())
+            else:
+                section.pop("cache_dir", None)  # 清空即回落到 tdlib_db/files
+            cfg["download"] = section
+            t.save_config(cfg)
+            # files_directory 只在 TDLib 初始化时读取，引擎已创建就改不了；
+            # 引擎还没起来时直接改运行期值，下次取引擎即用新目录。
+            engine = td_engine.current_engine()
+            if engine is None:
+                td_engine.set_cache_dir(section.get("cache_dir"))
+            self.send_json({
+                "ok": True,
+                "cache_dir": _cache_dir_info(cfg),
+                "applied": engine is None,
+                "effective_now": str(td_engine.cache_dir()),
+                "message": ("已生效" if engine is None
+                            else "已保存；重启服务后生效"),
+            })
+            return
         if path == "/api/download/params":
             body = self.read_json()
             cfg = t.load_config()
@@ -2478,6 +2528,13 @@ def main() -> None:
     if not args.library:
         print("  ! 未指定 --library / TARGET_LIBRARY，回退首个本地库")
     target_lib = ml.set_target_library(args.library)
+
+    # 文件缓存目录必须在任何 TDLib 实例创建之前定下来（files_directory 只在
+    # setTdlibParameters 时读取，运行中改不了，需重启服务）。
+    try:
+        print(f"文件缓存目录：{t.apply_cache_dir()}")
+    except OSError as exc:
+        print(f"  ! 文件缓存目录不可用（{exc}），回落到默认目录")
 
     # 首次启动种子默认库（把现有 ./downloads 注册进来）。离线库（移动盘已拔掉）
     # 只告警不创建，否则 FileNotFoundError 会让整个服务起不来。

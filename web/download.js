@@ -466,17 +466,17 @@ function renderEstimate(job){
   const e=job.estimate||{};
   if(e.pending_files==null){ el.style.display="none"; el.innerHTML=""; return; }
   const pending=e.pending_bytes||0;
-  const need=e.same_drive?pending*2:pending;
-  const short=(e.disk_free!=null&&e.disk_free<need)||
-              (!e.same_drive&&e.cache_free!=null&&e.cache_free<pending);
+  // 下完是移动（同盘 rename），任一时刻盘上只有一份，不存在 2 倍峰值
+  const short=(e.disk_free!=null&&e.disk_free<pending)||
+              (e.cache_free!=null&&e.cache_free<pending);
   const parts=[
     `本次待下载 <b>${e.pending_files}</b> 个 / <b>${fmtSize(pending)}</b>`,
     `已存在跳过 ${e.skipped_files||0} 个`,
   ];
   if(e.too_large_files) parts.push(`超大跳过 ${e.too_large_files} 个`);
   if(e.archived_files) parts.push(`已归档 ${e.archived_files} 个`);
-  if(e.disk_free!=null) parts.push(`媒体盘可用 ${fmtSize(e.disk_free)}${e.same_drive?"（含 TDLib 缓存）":""}`);
-  if(e.cache_free!=null&&!e.same_drive) parts.push(`TDLib 缓存盘可用 ${fmtSize(e.cache_free)}`);
+  if(e.disk_free!=null) parts.push(`媒体盘可用 ${fmtSize(e.disk_free)}`);
+  if(e.cache_free!=null&&!e.same_drive) parts.push(`缓存盘可用 ${fmtSize(e.cache_free)}`);
   if(short) parts.push('<span class="pill err">空间可能不足</span>');
   el.style.display="";
   el.innerHTML=parts.map(p=>`<span>${p}</span>`).join("");
@@ -747,6 +747,41 @@ async function saveDownloadParams(quiet=false){
 $("stallTimeout").addEventListener("change",()=>saveDownloadParams());
 $("maxAttempts").addEventListener("change",()=>saveDownloadParams());
 loadDownloadParams();
+
+/* 文件缓存目录：只影响 TDLib 的 files_directory（下载中转），改完需重启服务 */
+function renderCacheDir(d){
+  const c=(d&&d.cache_dir)||{};
+  const hint=$("cacheDirHint"); if(!hint) return;
+  const eff=c.effective||c.default||"";
+  const changed=(c.configured||"") && c.configured!==c.effective;
+  hint.innerHTML=changed
+    ? `当前生效：${escapeHtml(eff)}（配置已改，重启服务后切到 ${escapeHtml(c.configured)}）`
+    : `当前生效：${escapeHtml(eff)}`;
+}
+async function loadCacheDir(){
+  try{
+    const r=await fetch("/api/download/params"); const d=await r.json();
+    if(!d.ok) return;
+    $("cacheDir").value=((d.cache_dir||{}).configured)||"";
+    renderCacheDir(d);
+  }catch(e){}
+}
+async function saveCacheDir(){
+  const value=$("cacheDir").value.trim();
+  $("btnSaveCache").disabled=true;
+  try{
+    const r=await fetch("/api/download/cache",{method:"POST",
+      body:JSON.stringify({cache_dir:value})});
+    const d=await r.json();
+    if(!d.ok){ toast(d.error||"保存失败"); return; }
+    $("cacheDir").value=((d.cache_dir||{}).configured)||"";
+    renderCacheDir(d);
+    toast(d.message||"已保存");
+  }catch(e){ toast("保存失败："+e.message); }
+  finally{ $("btnSaveCache").disabled=false; }
+}
+$("btnSaveCache").addEventListener("click",saveCacheDir);
+loadCacheDir();
 $("failClose").onclick=()=>$("failModal").close();
 $("failClose2").onclick=()=>$("failModal").close();
 $("failModal").addEventListener("click",e=>{ if(e.target===$("failModal")) $("failModal").close(); });

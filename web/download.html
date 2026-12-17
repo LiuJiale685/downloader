@@ -74,6 +74,14 @@
         <div class="field"><label>&nbsp;</label>
           <label style="display:flex;gap:7px;align-items:center;color:var(--muted)">
             <input type="checkbox" id="overwrite" style="width:auto"> 覆盖已有文件</label></div>
+        <div class="field" style="flex:1 1 320px"><label for="cacheDir">文件缓存目录</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" id="cacheDir" placeholder="留空 = tdlib_db/files"
+              style="flex:1" title="TDLib 下载中转目录，只放临时文件；登录态与消息库始终在 tdlib_db/。改完需重启服务生效">
+            <button class="ghost" id="btnSaveCache" type="button" style="padding:5px 11px">保存</button>
+          </div>
+          <div id="cacheDirHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+        </div>
         <div class="field" style="margin-left:auto"><label>&nbsp;</label>
           <div style="display:flex;gap:10px">
             <button class="primary" id="btnStart">开始下载</button>

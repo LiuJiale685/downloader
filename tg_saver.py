@@ -221,6 +221,18 @@ def apply_download_params(cfg: dict | None = None, *, stall_timeout=None,
     return dict(params)
 
 
+def apply_cache_dir(cfg: dict | None = None) -> str:
+    """把 config.download.cache_dir 落到 TDLib 的文件缓存目录，返回生效路径。
+
+    必须在取引擎 / 开始下载之前调用：files_directory 只在 TDLib 初始化时读取，
+    运行中改目录不生效，需要重启服务。空值回落到 tdlib_db/files。
+    """
+    if cfg is None:
+        cfg = load_config()
+    section = (cfg or {}).get("download") or {}
+    return str(td_engine.set_cache_dir(section.get("cache_dir")))
+
+
 # 注：归档 / 还原 / 账本 / 归档密码 CLI（--set-archive-password / --archive /
 # --archive-tags / --archive-confirm / --restore / --restore-package /
 # --rebuild-from-package / --export-ledger）已迁至媒体端 media_service.py
@@ -933,8 +945,10 @@ def estimate_download(targets: list[dict], media_dir: Path, *,
         except (OSError, ValueError):
             return None
 
+    # 文件缓存的真实位置（可配置，见 /api/download/cache）。
+    cache = td_engine.cache_dir()
     try:
-        same_drive = media_dir.resolve().drive.lower() == TD_DB_DIR.resolve().drive.lower()
+        same_drive = media_dir.resolve().drive.lower() == cache.resolve().drive.lower()
     except OSError:
         same_drive = True
     return {
@@ -950,7 +964,8 @@ def estimate_download(targets: list[dict], media_dir: Path, *,
         "archived_files": archived_files,
         "archived_bytes": archived_bytes,
         "disk_free": free_of(media_dir),
-        "cache_free": free_of(TD_DB_DIR),
+        "cache_dir": str(cache),
+        "cache_free": free_of(cache),
         "same_drive": same_drive,
         "overwrite": bool(overwrite),
         "no_media": bool(no_media),
@@ -2293,12 +2308,12 @@ def cli_emit(name: str, payload: dict) -> None:
             print(f"  媒体库磁盘可用：{human(p['disk_free'])}")
         if p["cache_free"] is not None and not p["same_drive"]:
             print(f"  TDLib 缓存盘可用：{human(p['cache_free'])}")
-        need = p["pending_bytes"] * (2 if p["same_drive"] else 1)
-        if p["disk_free"] is not None and p["disk_free"] < need:
-            print("  ! 可用空间可能不足（媒体与 TDLib 缓存同盘时峰值约需 2 倍）")
-        elif (p["cache_free"] is not None and not p["same_drive"]
-              and p["cache_free"] < p["pending_bytes"]):
-            print("  ! TDLib 缓存盘可用空间可能不足")
+        # 下载完成后是移动（同盘 rename / 跨盘 move），任一时刻磁盘上只有一份，
+        # 因此缓存盘与媒体盘各自按待下载总量算，不存在 2 倍峰值。
+        if p["disk_free"] is not None and p["disk_free"] < p["pending_bytes"]:
+            print("  ! 媒体库磁盘可用空间不足")
+        elif (p["cache_free"] is not None and p["cache_free"] < p["pending_bytes"]):
+            print("  ! TDLib 缓存盘可用空间不足")
     elif name == "scanned":
         print(f"扫描完成: {payload['messages']} 条消息，文件 {payload['files']} 个。")
     elif name == "notice":
@@ -2397,6 +2412,7 @@ async def run(args) -> None:
         return
 
     cfg = load_config()
+    apply_cache_dir(cfg)  # 必须在 get_engine 之前：files_directory 只在初始化时读
     api_id, api_hash, phone = resolve_credentials(cfg)
 
     media_dir = out_dir / MEDIA_DIR_NAME
