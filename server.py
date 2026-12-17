@@ -1756,6 +1756,77 @@ def run_cleanup(targets: list[dict], lib_id: str | None) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 优雅停服
+# --------------------------------------------------------------------------- #
+# 有按钮停服时不能再让用户去任务管理器硬杀：硬杀会留下 td.binlog.new 与 .engine.lock，
+# 只能靠下次启动时的 start_server.bat 清理。这里复用 Ctrl+C 的同一条收尾链路：
+# 先停下载任务（保留断点）与清理任务，再让 serve_forever 返回，由 main 的 finally
+# 依次停通知调度、停采集监听、关 socket、关 TDLib（落 binlog）。
+SHUTDOWN_CONFIRM = "shutdown"  # 请求体必须显式带上，防误触/顺手调用
+STOP_GRACE_TIMEOUT = PIPELINE_SHUTDOWN_TIMEOUT + 5.0  # 等任务收尾的上限
+
+
+class ShutdownState:
+    """停服进度（幂等）：重复请求只重申一次，避免并发收尾互相打断。"""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.requested = False
+        self.message = ""
+
+    def begin(self) -> bool:
+        with self.lock:
+            if self.requested:
+                return False
+            self.requested = True
+            self.message = "正在收尾退出..."
+            return True
+
+    def set_message(self, message: str) -> None:
+        with self.lock:
+            self.message = message
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"requested": self.requested, "message": self.message}
+
+
+SHUTDOWN = ShutdownState()
+
+
+def _join_with_timeout(thread: threading.Thread | None, timeout: float) -> bool:
+    """等线程退出；已结束或本来就没线程都算成功。"""
+    if thread is None or not thread.is_alive():
+        return True
+    thread.join(timeout)
+    return not thread.is_alive()
+
+
+def _shutdown_worker(server: ThreadingHTTPServer) -> None:
+    if JOB.running:
+        SHUTDOWN.set_message("正在结束下载任务（保留断点）...")
+        JOB.control.stop()
+        if not _join_with_timeout(JOB.thread, STOP_GRACE_TIMEOUT):
+            print(f"  ! 停服：下载任务 {STOP_GRACE_TIMEOUT}s 内未收尾，继续退出")
+    if CLEANUP.running:
+        SHUTDOWN.set_message("正在结束清理任务...")
+        CLEANUP.control.stop()
+        if not _join_with_timeout(CLEANUP.thread, STOP_GRACE_TIMEOUT):
+            print(f"  ! 停服：清理任务 {STOP_GRACE_TIMEOUT}s 内未收尾，继续退出")
+    SHUTDOWN.set_message("正在关闭服务...")
+    # serve_forever 返回后由 main 的 finally 完成剩余收尾（停监听/关引擎/落盘）
+    server.shutdown()
+
+
+def request_shutdown(server: ThreadingHTTPServer) -> bool:
+    """受理一次停服请求；返回 False 表示之前已经受理过（幂等）。"""
+    if not SHUTDOWN.begin():
+        return False
+    threading.Thread(target=_shutdown_worker, args=(server,), daemon=True).start()
+    return True
+
+
+# --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
@@ -2300,6 +2371,16 @@ class Handler(BaseHTTPRequestHandler):
                 CLEANUP.message = "正在停止删除..."
             self.send_json({"ok": True})
             return
+        if path == "/api/shutdown":
+            body = self.read_json()
+            if body.get("confirm") != SHUTDOWN_CONFIRM:
+                self.send_error_json(
+                    f"缺少确认字段：请在请求体里带上 confirm=\"{SHUTDOWN_CONFIRM}\"", 400)
+                return
+            first = request_shutdown(self.server)
+            self.send_json({"ok": True, "accepted": first,
+                            "message": "正在收尾退出，稍后服务将停止"})
+            return
         self.send_error_json("未知接口", 404)
 
     def do_DELETE(self):
@@ -2440,7 +2521,7 @@ def main() -> None:
             print(f"  局域网访问: http://{ip}:{args.port}/download.html")
     print("  /download.html  下载管理（默认首页）")
     print(f"下载目标库：{target_lib['name']} → {target_lib['path']}")
-    print("下载/清理/采集三页可通过左侧栏互相切换。按 Ctrl+C 停止")
+    print("下载/清理/采集三页可通过左侧栏互相切换。左下「退出服务」或 Ctrl+C 停止")
 
     # 采集监听与 Web 同进程：tdlib_db 只允许一个进程持有，分成两个进程会互相抢锁。
     # 监听器只把资源转发进收藏；入库由对账回调在每次对账后跑一次增量扫描。
@@ -2459,6 +2540,8 @@ def main() -> None:
         stop_watch_listener()
         server.server_close()
         td_engine.close_engine()  # 正常退出时让 TDLib 落盘（binlog flush）
+        if SHUTDOWN.snapshot()["requested"]:
+            print("\n服务已停止（面板「退出服务」）")
 
 
 if __name__ == "__main__":

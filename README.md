@@ -33,6 +33,15 @@ pip install -r requirements.txt   :: tdjson
 - 媒体浏览/归档在媒体端：<http://127.0.0.1:8766/viewer.html>
 - 可用环境变量 `TG_PYTHON` 指定解释器。
 
+### 停止服务
+
+左侧栏底部「退出服务」（`POST /api/shutdown`，需带 `confirm`）或控制台 `Ctrl+C`，
+两者走同一条优雅收尾：先结束下载/清理任务（**已下载文件与断点保留**），再停通知调度与
+采集监听（flush 台账）、关 socket、关 TDLib 落盘 binlog。
+
+**别用任务管理器硬杀**：会留下 `td.binlog.new` 与 `.engine.lock`，下次启动时
+`start_server.bat` 才会清理，且 binlog 未 flush 可能丢少量 TDLib 状态。
+
 ## 离线维护命令（不需要登录 Telegram）
 
 ```bat
