@@ -775,8 +775,8 @@ def _is_transient(exc: BaseException) -> bool:
     if isinstance(exc, TdFloodWait):
         return True
     if isinstance(exc, TdError):
-        # 408=请求超时 429=限流 5xx=服务端；网络重连 TDLib 内部自理
-        return exc.code in (408, 429, 500, 502, 503)
+        # 408=请求超时 420=非会员批量操作限流 429=限流 5xx=服务端；网络重连 TDLib 内部自理
+        return exc.code in (408, 420, 429, 500, 502, 503)
     if isinstance(exc, (ConnectionError, OSError, EOFError, TimeoutError, asyncio.TimeoutError)):
         return True
     return type(exc).__name__ in ("TimedOutError", "ServerError", "FloodWaitError", "FloodError")
@@ -805,6 +805,25 @@ async def _get_messages(engine, ids: list[int], control: "JobControl", emit, lab
                 return None
 
 
+def _err_text(exc: BaseException) -> str:
+    """异常转成可展示的一行原因（TDLib 错误带 code）。"""
+    if isinstance(exc, TdError):
+        return f"[{exc.code}] {exc.message}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _alive_ids(engine, ids: list[int]) -> set[int] | None:
+    """删除前探活：返回远端仍存在的 id。None 表示探测结果不可信（读失败），按原样删除。"""
+    try:
+        found = await engine.get_messages(ids)
+    except Exception:
+        return None
+    if ids and not found:
+        # 一条都读不到更像读取异常而不是全被删，不据此跳过，避免误删不掉
+        return None
+    return set(found)
+
+
 async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl | None" = None,
                              emit=None) -> dict:
     """从 Telegram「收藏」中永久删除这些消息（revoke=True），返回统计。
@@ -812,6 +831,7 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
     targets: [{"id": 消息ID, "path": 本地绝对路径, "size": 索引里的大小}]
     只认 A 库的下载成功记录，不再校验本地文件——文件可能已被移出库目录或归档。
     每批 100 条，限流/断网可中断、可随时停止。
+    删前先探活：远端已不存在的（其它端删过/上一轮删过）记 skipped，不算失败。
     这不是“移到回收站”，Telegram 侧删除后不可恢复。
     """
     control = control or JobControl()
@@ -820,6 +840,7 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
     deleted: list[int] = []
     failed: list[int] = []
     skipped: list[int] = []
+    errors: list[str] = []
     emit("start", {"total": total})
 
     for start in range(0, total, 100):
@@ -828,8 +849,14 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
         chunk = targets[start:start + 100]
         if chunk:
             ids = [int(it["id"]) for it in chunk]
+            alive = await _alive_ids(engine, ids)
+            if alive is not None:
+                gone = [mid for mid in ids if mid not in alive]
+                if gone:  # 远端已删：直接记跳过，避免整批被判失败、也不再出现在清单
+                    skipped.extend(gone)
+                    ids = [mid for mid in ids if mid in alive]
             aborted = False
-            while True:
+            while ids:
                 if control.stopped:
                     aborted = True
                     break
@@ -838,12 +865,17 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
                     deleted.extend(ids)
                     break
                 except TdFloodWait as exc:
+                    if exc.seconds > 120:  # 长限流（如非会员批量删除）不闷等，明确报原因
+                        failed.extend(ids)
+                        errors.append(f"{_err_text(exc)}（{len(ids)} 条，需等待 {exc.seconds} 秒）")
+                        break
                     if not await _wait_with_stop(exc.seconds + 1, control):
                         aborted = True
                         break
                 except Exception as exc:
                     if not _is_transient(exc):
                         failed.extend(ids)  # 非网络类错误：这批记为失败，继续下一批
+                        errors.append(f"{_err_text(exc)}（{len(ids)} 条）")
                         break
                     if not await _wait_transient(15, control, emit,
                                                   f"删除时中断（{exc}）"):
@@ -857,7 +889,7 @@ async def delete_from_saved(engine, targets: list[dict], *, control: "JobControl
         })
 
     return {"total": total, "deleted": deleted, "failed": failed,
-            "skipped": skipped, "stopped": control.stopped}
+            "skipped": skipped, "errors": errors, "stopped": control.stopped}
 
 
 def _a_record_exists(conn: sqlite3.Connection | None, it: dict) -> bool:

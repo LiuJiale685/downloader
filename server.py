@@ -1714,11 +1714,16 @@ class Cleanup:
             self.finished_at = datetime.now().isoformat(timespec="seconds")
             self.deleted = len(result["deleted"])
             self.failed = len(result["failed"])
-            self.skipped += len(result["skipped"])
+            self.skipped = len(result["skipped"])  # 进度已写入过同值，这里用赋值避免重复累加
             self.done = self.total if not result["stopped"] else self.done
             head = "已停止" if result["stopped"] else "完成"
             self.message = (f"{head}：删除 {self.deleted} 条，失败 {self.failed} 条，"
                             f"跳过 {self.skipped} 条（已在别处删过）")
+            errors = result.get("errors") or []
+            if errors:  # 失败原因必须回显，否则只剩「失败 N 条」无法排查
+                self.message += f"；原因：{errors[0]}"
+                if "FLOOD_PREMIUM_WAIT" in errors[0]:
+                    self.message += "（Telegram 限制非会员批量删除，可稍后重试或分批删除）"
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1751,8 +1756,9 @@ def run_cleanup(targets: list[dict], lib_id: str | None) -> None:
             raise RuntimeError("tdlib_db 未登录，请先在命令行运行：python tg_saver.py --login")
         result = await t.delete_from_saved(
             engine, targets, control=CLEANUP.control, emit=CLEANUP.emit)
-        if result["deleted"]:
-            t.mark_remote_deleted(result["deleted"])  # 记下来，重跑下载时不再报「消息缺失」
+        gone = result["deleted"] + result["skipped"]
+        if gone:  # 删除成功与「远端已不存在」都要记账，重跑下载时不再报「消息缺失」
+            t.mark_remote_deleted(gone)
         CLEANUP.finish(result)
 
     def worker():

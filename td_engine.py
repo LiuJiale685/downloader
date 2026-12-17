@@ -66,7 +66,11 @@ LOCK_FILE_NAME = ".engine.lock"
 # testProxy 预检用的 @extra 标记，避免和引擎里其他请求的应答混淆
 PROBE_EXTRA = "__proxy_probe__"
 
-_RE_RETRY_AFTER = re.compile(r"retry after (\d+)", re.IGNORECASE)
+# Telegram 的限流有三种写法：旧版 "retry after 42"、新版 "FLOOD_WAIT_42"、
+# 以及非会员批量操作触发的 "FLOOD_PREMIUM_WAIT_42"（多数情况下 TDLib 给 code=420）。
+_RE_RETRY_AFTER = re.compile(
+    r"(?:retry after|FLOOD(?:_PREMIUM)?_WAIT_)\s*(\d+)", re.IGNORECASE)
+_FLOOD_CODES = (420, 429)
 
 # 下载过程中连续这么久没有任何进度更新，判定为停滞并交给上层重试，
 # 避免文件在缓存里已完整（不会再推 updateFile）或网络静默卡死时永久等待。
@@ -1202,7 +1206,7 @@ def _make_error(resp: dict) -> Exception:
     code = int(resp.get("code") or 0)
     message = str(resp.get("message") or "")
     m = _RE_RETRY_AFTER.search(message)
-    if code == 429 and m:
+    if code in _FLOOD_CODES and m:
         return TdFloodWait(int(m.group(1)))
     return TdError(code, message)
 
