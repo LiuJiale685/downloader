@@ -1463,11 +1463,6 @@ async def execute_job(
                                             dedup_status = "exists"  # 克隆成功，等同已存在
                                             sha_hint = dup_sha
                                             info["dedup"] = True  # hash 判重命中，通知单独计数
-                                            if not it.get("remote_unique_id") and hit.get("uid"):
-                                                # 指纹命中：沿用命中行的 uid，同步写进
-                                                # 本行与 messages.jsonl，下次直接命中第 2 层
-                                                it["remote_unique_id"] = hit["uid"]
-                                                record["remote_unique_id"] = hit["uid"]
                                         # 克隆失败（跨卷/占用）落回正常下载
                                     elif branch == "archived":
                                         dedup_status = "archived"  # 内容在归档包，不落库
@@ -1532,10 +1527,6 @@ async def execute_job(
                             conn, out_dir, target, info["path"], it,
                             lock=index_lock, sha_hint=sha_hint)
                         indexed = indexed_sha is not None
-                        if indexed and it.get("remote_unique_id") \
-                                and not record.get("remote_unique_id"):
-                            # index_file 按 sha 借到 uid 时回写 item，这里同步进 messages.jsonl
-                            record["remote_unique_id"] = it["remote_unique_id"]
                         if content_dup and not overwrite and info["status"] == "downloaded":
                             # 下载完算完 sha 才发现库内已有同内容：刚下的文件已被合并成
                             # 硬链接，改判为「已存在」并计入 hash 判重（§4.8 第 5 层）。
