@@ -11,6 +11,7 @@ code.txt
 password.txt
 run.log
 run.err.log
+autostart.log
 
 # 旧项目参考代码（独立仓库，不纳入本项目版本管理）
 compress_archive/
