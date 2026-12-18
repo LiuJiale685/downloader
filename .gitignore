@@ -12,6 +12,8 @@ password.txt
 run.log
 run.err.log
 autostart.log
+clash_verge_handoff.log
+clash_verge_handoff.ps1
 
 # 旧项目参考代码（独立仓库，不纳入本项目版本管理）
 compress_archive/
