@@ -638,6 +638,8 @@ class TDEngine:
 
         self._auth_state: str | None = None
         self._auth_cond = threading.Condition()
+        # 最近一次 updateConnectionState（断网时供自检/状态页读取）
+        self._connection: dict = {}
         self._extra_seq = 0
         self._extra_lock = threading.Lock()
 
@@ -675,6 +677,8 @@ class TDEngine:
                 with self._auth_cond:
                     self._auth_state = u["authorization_state"].get("@type")
                     self._auth_cond.notify_all()
+            elif t == "updateConnectionState":
+                self._connection = u.get("state") or {}
             elif t == "updateFile":
                 self._dispatch_file(u.get("file") or {})
             else:
@@ -826,6 +830,17 @@ class TDEngine:
     @property
     def ready(self) -> bool:
         return self._ready
+
+    @property
+    def connection_state(self) -> dict:
+        """最近一次 updateConnectionState 的快照（未经请求，可能略旧）。"""
+        return dict(self._connection)
+
+    async def get_connection_state(self, timeout: float = 5.0) -> dict:
+        """主动取当前连接状态（TDLib getConnectionState）；失败回退缓存值。"""
+        state = await self.request({"@type": "getConnectionState"}, timeout=timeout)
+        self._connection = state
+        return state
 
     async def ensure_login(self, phone: str, code_cb, pwd_cb) -> None:
         """走完登录状态机。code_cb/pwd_cb 是返回字符串的异步回调。"""

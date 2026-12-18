@@ -10,7 +10,7 @@
   ③ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
   ④ 每个采集对账窗口发一条对账通知（命中 / 重复）；
   ⑤ 服务启动就绪时发一条启动通知（机器名 / 访问地址 / 媒体库 / 采集监听 /
-     待继续任务 / 可黑名单转重试的文件数）。
+     待继续任务 / 可黑名单转重试的文件数 / 启动健康自检结果）。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
@@ -446,6 +446,33 @@ def startup_enabled(cfg: dict) -> bool:
 # --------------------------------------------------------------------------- #
 # 启动通知（服务启动就绪时发一条）
 # --------------------------------------------------------------------------- #
+HEALTH_LABELS = {"ok": "正常", "warn": "注意", "fail": "异常"}
+
+
+def _health_lines(health: dict) -> list[str]:
+    """把健康自检结果折成通知里的几行；异常项排在前面，通过的只列名字。"""
+    checks = list(health.get("checks") or [])
+    status = health.get("status") or "ok"
+    parts = []
+    for s in ("fail", "warn", "ok"):
+        n = sum(1 for c in checks if c.get("status") == s)
+        if n:
+            parts.append(f"{n} 项{HEALTH_LABELS[s]}")
+    head = f"- 总体 {HEALTH_LABELS.get(status, status)}"
+    if parts:
+        head += f"（{'，'.join(parts)}）"
+    lines = [head]
+    for c in checks:
+        if c.get("status") == "ok":
+            continue
+        lines.append(f"- {HEALTH_LABELS.get(c.get('status'), '?')}："
+                     f"{c.get('name')} —— {c.get('detail')}")
+    good = [str(c.get("name")) for c in checks if c.get("status") == "ok"]
+    if good:
+        lines.append("- 通过 " + "、".join(good))
+    return lines
+
+
 def build_startup(now: datetime, *, url: str | None = None,
                   library_name: str | None = None,
                   library_path: str | None = None,
@@ -453,8 +480,10 @@ def build_startup(now: datetime, *, url: str | None = None,
                   host_name: str | None = None,
                   resume: dict | None = None,
                   blacklist: dict | None = None,
+                  health: dict | None = None,
                   cfg: dict | None = None) -> tuple[str, str]:
-    """启动通知：机器名 + 访问地址 + 目标媒体库 + 采集监听 + 待继续任务 + 可转重试黑名单。"""
+    """启动通知：机器名 + 访问地址 + 目标媒体库 + 采集监听 + 健康自检 +
+    待继续任务 + 可转重试黑名单。"""
     title = f"服务已启动 {now:%m-%d %H:%M}"
     lines = [f"### {title}", ""]
     if host_name:
@@ -468,6 +497,8 @@ def build_startup(now: datetime, *, url: str | None = None,
         lines.append(lib)
     if watch_state:
         lines.append(f"- 采集监听 {watch_state}")
+    if health is not None:
+        lines += ["", "**启动自检**"] + _health_lines(health)
     if resume is not None:
         tasks_n = int(resume.get("resume_tasks") or 0)
         pending = int(resume.get("pending_files") or 0)

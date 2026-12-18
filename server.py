@@ -43,6 +43,7 @@ from dl_store import (
 )
 import watch as watch_mod
 import notify as notify_mod
+import health as health_mod
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -694,36 +695,54 @@ def _startup_backlog(target_lib: dict | None) -> tuple[dict, dict]:
 
 
 def notify_startup(url: str, target_lib: dict | None) -> None:
-    """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。"""
+    """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。
+
+    启动健康自检也在后台线程里跑：代理不可用时要重试，不能拖慢开服。
+    """
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not notify_mod.startup_enabled(cfg):
         return
     if notify_mod.in_quiet_hours(cfg, datetime.now()):
         print("  · 静默时段，跳过启动通知")
         return
-    snap = _listener_snapshot()
-    if snap.get("running"):
-        watch_state = "运行中"
-    elif snap.get("error"):
-        watch_state = f"未启动（{snap['error']}）"
-    else:
-        watch_state = "未启用"
-    try:
-        resume, blacklist = _startup_backlog(target_lib)
-    except Exception as exc:  # 统计失败只丢这两行，不影响启动通知本身
-        print(f"  ! 启动通知统计失败：{exc}")
-        resume = blacklist = None
-    try:
-        notify_mod.send_startup_async(
-            cfg, url=url,
-            host_name=socket.gethostname(),
-            library_name=(target_lib or {}).get("name"),
-            library_path=(target_lib or {}).get("path"),
-            watch_state=watch_state,
-            resume=resume,
-            blacklist=blacklist)
-    except Exception as exc:  # 通知失败绝不影响服务启动
-        print(f"  ! 启动通知发送失败：{exc}")
+
+    def worker() -> None:
+        try:
+            health = health_mod.run_startup_checks(
+                cfg=t.load_config(), target_lib=target_lib)
+            print(f"  启动自检：{health_mod.summary(health)}")
+            for c in health["checks"]:
+                if c["status"] != "ok":
+                    print(f"  ! {c['name']}：{c['detail']}")
+        except Exception as exc:  # 自检失败只丢这一段，不影响启动通知本身
+            print(f"  ! 启动自检失败：{exc}")
+            health = None
+        snap = _listener_snapshot()
+        if snap.get("running"):
+            watch_state = "运行中"
+        elif snap.get("error"):
+            watch_state = f"未启动（{snap['error']}）"
+        else:
+            watch_state = "未启用"
+        try:
+            resume, blacklist = _startup_backlog(target_lib)
+        except Exception as exc:  # 统计失败只丢这两行，不影响启动通知本身
+            print(f"  ! 启动通知统计失败：{exc}")
+            resume = blacklist = None
+        try:
+            notify_mod.send_startup_async(
+                cfg, url=url,
+                host_name=socket.gethostname(),
+                library_name=(target_lib or {}).get("name"),
+                library_path=(target_lib or {}).get("path"),
+                watch_state=watch_state,
+                health=health,
+                resume=resume,
+                blacklist=blacklist)
+        except Exception as exc:  # 通知失败绝不影响服务启动
+            print(f"  ! 启动通知发送失败：{exc}")
+
+    threading.Thread(target=worker, daemon=True, name="startup-notify").start()
 
 
 def notify_status() -> dict:
