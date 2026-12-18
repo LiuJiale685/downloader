@@ -659,10 +659,47 @@ def reload_notify_scheduler() -> dict:
     return start_notify_scheduler()
 
 
+def _startup_backlog(target_lib: dict | None) -> tuple[dict, dict]:
+    """启动通知用：待继续任务 / 待下载文件数，以及可「黑名单转重试」的文件数。
+
+    待继续 = 状态为 interrupted（上次退出未完成）或 paused（手动暂停）的任务；
+    待下载文件数按任务记录里最后一次统计（total - checked）估算，结束前未统计到的按 0 计。
+    黑名单按（媒体库, 消息 ID）去重，避免同一文件在多次任务里重复计数。
+    """
+    resume_tasks = pending_files = 0
+    bl_ids: set[tuple[str, int]] = set()
+    bl_tasks: set[str] = set()
+    with _TASKS_LOCK:
+        tasks = [dict(task) for task in _tasks_load()]
+    for task in tasks:
+        if target_lib and task.get("library_id") != target_lib["id"]:
+            continue
+        if task.get("status") in ("interrupted", "paused"):
+            resume_tasks += 1
+            stats = task.get("stats") or {}
+            total = int(stats.get("total") or 0)
+            checked = int(stats.get("checked") or 0)
+            if total:
+                pending_files += max(0, total - checked)
+            else:  # 停在扫描阶段还没出总数：退回扫描时的待下载估算
+                pending_files += max(0, int(stats.get("pending_files") or 0))
+        ids = task.get("blacklist") or []
+        if ids:
+            bl_tasks.add(str(task.get("id")))
+            for mid in ids:
+                bl_ids.add((str(task.get("library_id")), int(mid)))
+    resume = {"resume_tasks": resume_tasks, "pending_files": pending_files}
+    blacklist = {"files": len(bl_ids), "tasks": len(bl_tasks)}
+    return resume, blacklist
+
+
 def notify_startup(url: str, target_lib: dict | None) -> None:
     """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。"""
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not notify_mod.startup_enabled(cfg):
+        return
+    if notify_mod.in_quiet_hours(cfg, datetime.now()):
+        print("  · 静默时段，跳过启动通知")
         return
     snap = _listener_snapshot()
     if snap.get("running"):
@@ -672,11 +709,19 @@ def notify_startup(url: str, target_lib: dict | None) -> None:
     else:
         watch_state = "未启用"
     try:
+        resume, blacklist = _startup_backlog(target_lib)
+    except Exception as exc:  # 统计失败只丢这两行，不影响启动通知本身
+        print(f"  ! 启动通知统计失败：{exc}")
+        resume = blacklist = None
+    try:
         notify_mod.send_startup_async(
             cfg, url=url,
+            host_name=socket.gethostname(),
             library_name=(target_lib or {}).get("name"),
             library_path=(target_lib or {}).get("path"),
-            watch_state=watch_state)
+            watch_state=watch_state,
+            resume=resume,
+            blacklist=blacklist)
     except Exception as exc:  # 通知失败绝不影响服务启动
         print(f"  ! 启动通知发送失败：{exc}")
 
@@ -707,6 +752,10 @@ def notify_test(body: dict) -> dict:
     cfg = notify_mod.merge_config_patch(body, t.load_config().get("notify"))
     if not cfg["webhook_url"]:
         return {"ok": False, "error": "未填写 Webhook 地址"}
+    if notify_mod.in_quiet_hours(cfg, datetime.now()):
+        return {"ok": False, "error": (
+            f"当前处于静默时段 {cfg['quiet_start']}–{cfg['quiet_end']}，"
+            "测试消息也不发送；如需发送请调整静默时段后重试")}
     if not notify_mod.send_test(cfg):
         return {"ok": False, "error": "发送失败，请检查 Webhook 与加签密钥（详见服务日志）"}
     return {"ok": True}

@@ -4,12 +4,13 @@
 
 挂在 server.py 的常驻线程里跑（与采集监听、增量扫描同进程），配置在 config.json
 的 notify 段。优先级约定：
-  ① 「发送测试消息」与「服务启动通知」最高，任何时候都能发，不受静默时段约束；
-  ② 静默时段（如 20:00–07:00，支持跨零点）优先级次之，其余所有通知都服从此配置；
-  ③ 小时进度通知只在有活动（任务在跑或有新增内容）时发，间隔可配；
-  ④ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
-  ⑤ 每个采集对账窗口发一条对账通知（命中 / 重复）；
-  ⑥ 服务启动就绪时发一条启动通知（访问地址 / 媒体库 / 采集监听状态）。
+  ① 静默时段（如 20:00–07:00，支持跨零点）优先级最高，期间一律不发，
+     包括「发送测试消息」与「服务启动通知」（起止相同表示不设静默）；
+  ② 小时进度通知只在有活动（任务在跑或有新增内容）时发，间隔可配；
+  ③ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
+  ④ 每个采集对账窗口发一条对账通知（命中 / 重复）；
+  ⑤ 服务启动就绪时发一条启动通知（机器名 / 访问地址 / 媒体库 / 采集监听 /
+     待继续任务 / 可黑名单转重试的文件数）。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
@@ -59,7 +60,7 @@ DEFAULTS = {
     "secret": "",
     "at_mobiles": [],
     "at_all": False,
-    # 静默时段（支持跨零点，如 20:00–07:00）：期间除「发送测试消息」外一律不发
+    # 静默时段（支持跨零点，如 20:00–07:00）：优先级最高，期间一律不发（含测试/启动通知）
     "quiet_start": "20:00",
     "quiet_end": "07:00",
     "hourly_interval_h": 1,           # 小时进度通知的间隔（小时）
@@ -449,10 +450,15 @@ def build_startup(now: datetime, *, url: str | None = None,
                   library_name: str | None = None,
                   library_path: str | None = None,
                   watch_state: str | None = None,
+                  host_name: str | None = None,
+                  resume: dict | None = None,
+                  blacklist: dict | None = None,
                   cfg: dict | None = None) -> tuple[str, str]:
-    """启动通知：访问地址 + 目标媒体库 + 采集监听状态 + 当前通知节奏。"""
+    """启动通知：机器名 + 访问地址 + 目标媒体库 + 采集监听 + 待继续任务 + 可转重试黑名单。"""
     title = f"服务已启动 {now:%m-%d %H:%M}"
     lines = [f"### {title}", ""]
+    if host_name:
+        lines.append(f"- 机器 {host_name}")
     if url:
         lines.append(f"- 访问地址 {url}")
     if library_name:
@@ -462,6 +468,21 @@ def build_startup(now: datetime, *, url: str | None = None,
         lines.append(lib)
     if watch_state:
         lines.append(f"- 采集监听 {watch_state}")
+    if resume is not None:
+        tasks_n = int(resume.get("resume_tasks") or 0)
+        pending = int(resume.get("pending_files") or 0)
+        if tasks_n or pending:
+            lines.append(f"- 待继续 {tasks_n:,} 个任务，待下载 {pending:,} 个文件")
+        else:
+            lines.append("- 待继续：无（没有暂停/中断的任务）")
+    if blacklist is not None:
+        files_n = int(blacklist.get("files") or 0)
+        tasks_n = int(blacklist.get("tasks") or 0)
+        if files_n:
+            lines.append(f"- 可黑名单转重试 {files_n:,} 个文件"
+                         f"（来自 {tasks_n:,} 条任务）")
+        else:
+            lines.append("- 可黑名单转重试：无")
     if cfg:
         lines += ["", "**通知设置**",
                   f"- 小时进度 每 {cfg.get('hourly_interval_h')} 小时"
@@ -473,8 +494,11 @@ def build_startup(now: datetime, *, url: str | None = None,
 
 
 def send_startup_async(cfg: dict, **kwargs) -> bool:
-    """启动通知：服务启动就绪即发，不受静默时段限制（重启是人为操作）。"""
+    """启动通知：服务启动就绪即发，但静默时段内不发（静默优先级最高）。"""
     if not startup_enabled(cfg):
+        return False
+    if in_quiet_hours(cfg, datetime.now()):
+        logger.info("静默时段，跳过启动通知")
         return False
     return _send_async("notify-startup", cfg,
                        lambda: build_startup(datetime.now(), cfg=cfg, **kwargs))
@@ -503,7 +527,7 @@ def send_job_done_async(cfg: dict, summary: dict, *,
                         task_name: str | None = None,
                         started_at: str | None = None,
                         error: str | None = None) -> bool:
-    """任务完成通知：静默时段内不发（测试消息才不受限）。"""
+    """任务完成通知：静默时段内不发。"""
     if not job_done_enabled(cfg):
         return False
     if in_quiet_hours(cfg, datetime.now()):
@@ -755,20 +779,22 @@ def merge_config_patch(body: dict, current: dict | None = None) -> dict:
 
 
 def send_test(cfg: dict) -> bool:
-    """配置页「发送测试消息」：用当前提交的配置真发一条（不受静默时段限制）。"""
+    """配置页「发送测试消息」：用当前提交的配置真发一条（静默时段内不发）。"""
+    if in_quiet_hours(cfg, datetime.now()):
+        logger.info("静默时段，跳过测试消息")
+        return False
     bot = _bot_of(cfg)
     now = datetime.now()
     title = f"钉钉通知测试 {now:%m-%d %H:%M}"
     text = "\n".join([
         f"### {title}", "",
         "- 通知配置已生效，能收到这条说明 Webhook（及加签密钥）可用。",
-        "- 测试消息优先级最高，静默时段也会发。",
-        f"- 静默时段 {cfg['quiet_start']}–{cfg['quiet_end']}，期间不发送其他通知。",
+        f"- 静默时段 {cfg['quiet_start']}–{cfg['quiet_end']} 优先级最高，期间任何通知（含测试消息与启动通知）都不发送。",
         f"- 小时进度：每 {cfg['hourly_interval_h']} 小时"
         f"{'，仅有任务/新增时发' if cfg.get('hourly_only_when_active') else ''}。",
         f"- 任务完成通知：{'开启' if cfg.get('on_job_done') else '关闭'}；"
         f"采集对账通知：{'开启' if cfg.get('on_reconcile') else '关闭'}",
-        f"- 启动通知：{'开启' if cfg.get('on_startup') else '关闭'}（启动即发，不受静默限制）",
+        f"- 启动通知：{'开启' if cfg.get('on_startup') else '关闭'}（启动即发，静默时段内同样不发）",
     ])
     return bot.send_markdown(title, text)
 
