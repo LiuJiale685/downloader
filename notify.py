@@ -294,6 +294,8 @@ def _job_lines(job: dict | None) -> list[str]:
     parts = [f"进度 {job.get('checked', 0):,}/{job.get('total', 0):,}",
              f"下载 {counters.get('downloaded', 0):,}",
              f"跳过 {counters.get('skipped', 0):,}"]
+    if counters.get("blacklisted"):
+        parts.append(f"拉黑 {counters['blacklisted']:,}")
     if counters.get("failed"):
         parts.append(f"失败 {counters['failed']:,}")
     if counters.get("too_large"):
@@ -332,21 +334,20 @@ def build_hourly(now: datetime, stats: dict, job: dict | None,
 def job_counts(summary: dict) -> dict:
     """把任务 summary 折成「总计 / 跳过 / hash 判重 / 黑名单 / 有效」五个数。
 
-    口径：跳过不包含 hash 判重与黑名单，三者互斥；有效 = 总计 - 跳过 - 判重 - 黑名单。
+    口径：summary 的 skipped 已不含黑名单；判重（deduped）是其中的子集，
+    三者互斥。有效 = 总计 - 跳过 - 黑名单。
     """
     total = int(summary.get("files") or summary.get("total") or 0)
     skipped = int(summary.get("skipped") or 0)
-    deduped = int(summary.get("deduped") or 0)
+    deduped = min(int(summary.get("deduped") or 0), skipped)
     blacklisted = int(summary.get("blacklisted") or 0)
-    deduped = min(deduped, skipped)
-    blacklisted = min(blacklisted, skipped - deduped)
-    plain_skip = max(0, skipped - deduped - blacklisted)
+    plain_skip = max(0, skipped - deduped)
     return {
         "total": total,
         "skipped": plain_skip,
         "deduped": deduped,
         "blacklisted": blacklisted,
-        "effective": max(0, total - skipped),
+        "effective": max(0, total - skipped - blacklisted),
     }
 
 

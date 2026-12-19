@@ -635,7 +635,8 @@ function renderJob(job){
   const c=job.counters||{};
   $("counterRow").innerHTML=[["文件",job.total||0],["已处理",job.checked||0],
     ["剩余",job.remaining!=null?job.remaining:0],["下载",c.downloaded||0],
-    ["跳过",c.skipped||0],["超大",c.too_large||0],["取消",c.cancelled||0],["失败",c.failed||0],
+    ["跳过",c.skipped||0],["拉黑",blacklistedCount],
+    ["超大",c.too_large||0],["取消",c.cancelled||0],["失败",c.failed||0],
     ["速度",fmtSpeed(job.speed)],["预计剩余",job.eta!=null?fmtEta(job.eta):"—"],
     ["并发",job.concurrency||"—"],
     ["停滞判定",job.stall_timeout!=null?`${job.stall_timeout}s`:"—"],

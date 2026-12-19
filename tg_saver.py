@@ -1262,7 +1262,7 @@ async def execute_job(
     items: list[dict] = []
     targets: list[dict] = []
     counters = {
-        "downloaded": 0, "skipped": 0, "failed": 0,
+        "downloaded": 0, "skipped": 0, "failed": 0, "blacklisted": 0,
         "too_large": 0, "cancelled": 0, "indexed": 0, "untagged": 0,
     }
     indexed_ids: set[int] = set()
@@ -1414,7 +1414,7 @@ async def execute_job(
         emit("scanned", {"messages": len(items), "files": len(targets)})
 
         counters = {
-            "downloaded": 0, "skipped": 0, "failed": 0,
+            "downloaded": 0, "skipped": 0, "failed": 0, "blacklisted": 0,
             "too_large": 0, "cancelled": 0, "indexed": 0, "untagged": 0,
         }
         indexed_ids.clear()
@@ -1456,9 +1456,9 @@ async def execute_job(
                 sha_hint: str | None = None  # 判重克隆分支已知的内容 sha
                 try:
                     if control.is_blacklisted(it["id"]):
-                        # 黑名单优先级最高：不进下载、不判重克隆，直接记跳过
+                        # 黑名单优先级最高：不进下载、不判重克隆，单独记拉黑（不计入跳过）
                         info["status"] = "blacklisted"
-                        counter_key = "skipped"
+                        counter_key = "blacklisted"
                     elif control.is_cancelled(it["id"]):
                         info["status"] = "cancelled"
                         counter_key = "cancelled"
@@ -1539,7 +1539,7 @@ async def execute_job(
                                     # 拉黑会同时取消在途下载：显示与计数按黑名单归口
                                     if control.is_blacklisted(it["id"]):
                                         info["status"] = "blacklisted"
-                                        counter_key = "skipped"
+                                        counter_key = "blacklisted"
                                     else:
                                         counter_key = "cancelled"
                                 elif status == "failed" and blacklist_on_fail:
@@ -1548,7 +1548,7 @@ async def execute_job(
                                     emit("blacklisted", {"ids": [it["id"]], "source": "auto"})
                                     info["error"] = error
                                     info["status"] = "blacklisted"
-                                    counter_key = "skipped"
+                                    counter_key = "blacklisted"
                                 else:
                                     info["error"] = error
                                     counter_key = "failed"
@@ -1628,8 +1628,13 @@ async def execute_job(
                             elif info["status"] == "cancelled":
                                 counters["failed"] -= 1
                                 counters["cancelled"] += 1
+                            elif info["status"] == "blacklisted":
+                                # 重试耗尽被拉黑：从失败挪到拉黑，两者口径互斥
+                                counters["failed"] -= 1
+                                counters["blacklisted"] += 1
                         elif prev_status == "blacklisted" and info["status"] in ("downloaded", "exists"):
-                            # 用户从黑名单移除后重下成功：补记下载数
+                            # 用户从黑名单移除后重下成功：拉黑转下载
+                            counters["blacklisted"] = max(0, counters["blacklisted"] - 1)
                             counters["downloaded"] += 1
                             recovered += 1
                         if indexed:
@@ -1907,7 +1912,7 @@ async def execute_job(
         "messages": len(items),
         "files": total,
         "downloaded": _count("downloaded"),
-        "skipped": _count("exists", "skipped", "deleted_remote", "archived", "blacklisted"),
+        "skipped": _count("exists", "skipped", "deleted_remote", "archived"),
         "blacklisted": _count("blacklisted"),
         "deduped": sum(1 for f in final_files if f.get("dedup")),
         "failed": _count("failed", "missing"),

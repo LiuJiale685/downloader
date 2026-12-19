@@ -48,7 +48,8 @@ import health as health_mod
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
-COUNTER_KEYS = ("downloaded", "skipped", "failed", "too_large", "cancelled", "indexed", "untagged")
+COUNTER_KEYS = ("downloaded", "skipped", "failed", "blacklisted",
+                "too_large", "cancelled", "indexed", "untagged")
 FAIL_ACTIONS = ("blacklist", "retry")  # 失败去向：加入黑名单 / 进失败重试（互斥）
 SPEED_WINDOW = 5.0        # 速度统计的滑动窗口（秒），覆盖几个 512KB 分块，抹平分块锯齿
 SPEED_MIN_INTERVAL = 0.4  # 两次速度更新的最小间隔，避免多客户端轮询时过度平滑
