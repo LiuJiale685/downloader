@@ -713,4 +713,6 @@ main.app-main { flex: 1; min-width: 0; padding: 0; max-width: none; margin: 0; }
   border: 1px solid #4d3f16; color: var(--warn); background: rgba(240,180,41,.10);
 }
 .task-badge.sel-badge { border-color: #26406b; color: var(--accent); background: rgba(74,144,226,.12); }
+/* 任务记录折叠时的「展开全部 / 收起」 */
+.task-more { padding: 10px 0 4px; text-align: center; }
 

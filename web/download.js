@@ -18,6 +18,70 @@ const TASK_STATE_LABEL = { scanning:"扫描中", running:"下载中", retrying:"
   paused:"已暂停", stopping:"结束中", done:"已完成", interrupted:"已中断", error:"出错" };
 const TASK_LIVE = new Set(["scanning","running","retrying","paused","stopping"]);
 
+/* 任务记录筛选：默认只显示待处理（进行中/已中断/出错/未完成/遗留黑名单），
+ * 全部完成且无遗留的任务收进「已完成」，避免历史记录越积越长。 */
+const TASK_FILTERS = [
+  { key:"todo", label:"待处理" },
+  { key:"live", label:"进行中" },
+  { key:"done", label:"已完成" },
+  { key:"all",  label:"全部"   },
+];
+const TASK_PREVIEW = 5;              // 折叠时最多显示几条
+const TASK_FILTER_STORE = "dl.taskFilter";
+const TASK_EXPAND_STORE = "dl.taskExpanded";
+dl.taskFilter = "todo";
+dl.tasksExpanded = false;
+try{
+  const f = localStorage.getItem(TASK_FILTER_STORE);
+  if(TASK_FILTERS.some(x=>x.key===f)) dl.taskFilter = f;
+  dl.tasksExpanded = localStorage.getItem(TASK_EXPAND_STORE)==="1";
+}catch(e){ /* 存储不可用时按默认 */ }
+
+function taskHasBlacklist(t){ return (t.blacklist||[]).length>0; }
+function taskIsLive(t){ return TASK_LIVE.has(t.status); }
+function taskIsDone(t){
+  return t.status==="done" && !t.unfinished && !taskHasBlacklist(t);
+}
+function taskIsTodo(t){
+  return taskIsLive(t) || t.status==="interrupted" || t.status==="error"
+    || (t.status==="done" && !!t.unfinished) || taskHasBlacklist(t);
+}
+function taskMatchFilter(t, key){
+  if(key==="todo") return taskIsTodo(t);
+  if(key==="live") return taskIsLive(t);
+  if(key==="done") return taskIsDone(t);
+  return true;
+}
+let _taskFilterSig = "";
+function renderTaskFilters(tasks){
+  const box=$("taskFilters"); if(!box) return;
+  const counts = { todo:0, live:0, done:0, all:tasks.length };
+  tasks.forEach(t=>{
+    if(taskIsTodo(t)) counts.todo++;
+    if(taskIsLive(t)) counts.live++;
+    if(taskIsDone(t)) counts.done++;
+  });
+  const sig = dl.taskFilter+"|"+["todo","live","done","all"].map(k=>counts[k]).join(",");
+  if(sig===_taskFilterSig) return;   // 轮询期间数字没变就不重建，避免闪动
+  _taskFilterSig = sig;
+  box.innerHTML = TASK_FILTERS.map(f=>
+    `<span class="chip${dl.taskFilter===f.key?" on":""}" data-task-filter="${f.key}"
+      title="只看${f.label}的任务记录">${f.label}<span class="n">${counts[f.key]}</span></span>`
+  ).join("");
+}
+function setTaskFilter(key){
+  if(!TASK_FILTERS.some(f=>f.key===key) || dl.taskFilter===key) return;
+  dl.taskFilter = key;
+  try{ localStorage.setItem(TASK_FILTER_STORE, key); }catch(e){}
+  _taskFilterSig = "";              // 强制重建筛选条
+  renderTasks(_tasksCache);
+}
+function setTasksExpanded(on){
+  dl.tasksExpanded = !!on;
+  try{ localStorage.setItem(TASK_EXPAND_STORE, on?"1":"0"); }catch(e){}
+  renderTasks(_tasksCache);
+}
+
 function taskState(t){
   if(t.status==="done" && t.unfinished) return "已结束（未完成）";
   return TASK_STATE_LABEL[t.status]||t.status||"—";
@@ -70,6 +134,7 @@ function fmtShortTime(v){
 }
 function renderTasks(tasks){
   const box=$("taskList");
+  renderTaskFilters(tasks);
   if(!tasks.length){
     box.innerHTML='<div class="muted" style="font-size:12px;padding:6px 0">'
       +'当前媒体库还没有任务记录。开始一次下载后会自动保存到这里。</div>';
@@ -77,7 +142,17 @@ function renderTasks(tasks){
   }
   const busy=!!(dl.lastJob && TASK_LIVE.has(dl.lastJob.status));
   const currentId=dl.lastJob && dl.lastJob.task_id;
-  box.innerHTML=tasks.map(t=>{
+  // 按筛选口径过滤；当前点选的任务即使被筛掉也保留，避免视图莫名跳回实时任务
+  const view=tasks.filter(t=>taskMatchFilter(t,dl.taskFilter))
+    .concat(tasks.filter(t=>!taskMatchFilter(t,dl.taskFilter) && t.id===dl.selectedTaskId));
+  if(!view.length){
+    box.innerHTML=`<div class="muted" style="font-size:12px;padding:6px 0">`
+      +`当前筛选下没有任务记录（共 ${tasks.length} 条，可切换上方筛选）。</div>`;
+    return;
+  }
+  const folded=!dl.tasksExpanded && view.length>TASK_PREVIEW;
+  const shown=folded?view.slice(0,TASK_PREVIEW):view;
+  box.innerHTML=shown.map(t=>{
     const isCurrent=(t.id===currentId)&&busy;
     const runLabel=isCurrent?"进行中":(t.status==="done"?"再次运行":"继续");
     const bl=(t.blacklist||[]).length;
@@ -104,7 +179,10 @@ function renderTasks(tasks){
         <button class="ghost" data-task-del="${escapeHtml(t.id)}" style="padding:5px 10px"
           ${isCurrent?"disabled":""} title="只删除任务记录，不删除已下载文件">删除记录</button>
       </div></div>`;
-  }).join("");
+  }).join("") + (view.length>TASK_PREVIEW
+    ? `<div class="task-more"><button class="ghost" type="button" data-task-expand
+        style="padding:5px 12px">${folded?`展开全部（共 ${view.length} 条）`:"收起"}</button></div>`
+    : "");
 }
 /* 当前点选查看的任务记录（未选 = 跟随实时任务） */
 function selectedTask(){
@@ -857,6 +935,9 @@ document.addEventListener("click",e=>{
   }
   const td=e.target.closest("[data-task-detail]");
   if(td){ showTaskDetail(td.dataset.taskDetail); return; }
+  const tf=e.target.closest("[data-task-filter]");
+  if(tf){ setTaskFilter(tf.dataset.taskFilter); return; }
+  if(e.target.closest("[data-task-expand]")){ setTasksExpanded(!dl.tasksExpanded); return; }
   const tc=e.target.closest("[data-task-continue]");
   if(tc){ continueTask(tc.dataset.taskContinue); return; }
   const delTask=e.target.closest("[data-task-del]");
