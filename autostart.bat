@@ -11,6 +11,10 @@ set "LOG=%~dp0autostart.log"
 rem Interpreter with tdjson installed. Override via TG_PYTHON if needed.
 if defined TG_PYTHON (set "PY=%TG_PYTHON%") else (set "PY=D:\ProgramData\miniconda3\envs\python310\python.exe")
 
+rem Download target library (A库/文件落盘)；媒体库仍是 H:\ll，下载完成后用
+rem media\sync_to_media.py ingest 回灌。可用同名环境变量覆盖。
+if not defined TARGET_LIBRARY set "TARGET_LIBRARY=H:\tdlib_down"
+
 echo. >> "%LOG%"
 echo ===== %DATE% %TIME% START ===== >> "%LOG%"
 

@@ -6,6 +6,10 @@ cd /d "%~dp0"
 rem Use TG_PYTHON env var to pick an interpreter; default to python on PATH.
 if defined TG_PYTHON (set "PY=%TG_PYTHON%") else (set "PY=python")
 
+rem Download target library (A库/文件落盘)；媒体库仍是 H:\ll，下载完成后用
+rem media\sync_to_media.py ingest 回灌。可用同名环境变量覆盖。
+if not defined TARGET_LIBRARY set "TARGET_LIBRARY=H:\tdlib_down"
+
 if "%~1"=="" (set "HOST=0.0.0.0") else (set "HOST=%~1")
 if "%~2"=="" (set "PORT=8765") else (set "PORT=%~2")
 
