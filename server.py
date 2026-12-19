@@ -1127,6 +1127,8 @@ def _task_find(task_id: str | None) -> dict | None:
 
 
 def _task_name(params: dict) -> str:
+    if params.get("retry_batch"):
+        return f"黑名单汇总重试 · {len(params.get('retry_ids') or [])} 个文件"
     if params.get("incremental"):
         name = "增量下载（追平水位即停）"
     else:
@@ -1647,6 +1649,87 @@ def start_retry_job(ids: list[int], *, lib_id=None, parent_id: str | None = None
     run_job({"retry_ids": ids, "concurrency": concurrency,
              "stall_timeout": stall_timeout, "max_attempts": max_attempts,
              "fail_action": fail_action}, lib)
+    return None
+
+
+def aggregate_blacklist_ids(lib_id: str | None = None) -> list[int]:
+    """汇总某媒体库下所有任务记录遗留的黑名单消息 ID（去重、升序）。"""
+    with _TASKS_LOCK:
+        tasks = [x for x in _tasks_load()
+                 if not lib_id or x.get("library_id") == lib_id]
+        ids: set[int] = set()
+        for task in tasks:
+            for mid in task.get("blacklist") or []:
+                try:
+                    ids.add(int(mid))
+                except (TypeError, ValueError):
+                    continue
+    return sorted(ids)
+
+
+def _clear_blacklist_ids(lib_id: str | None, ids: set[int],
+                         exclude_id: str | None = None) -> int:
+    """把已并入汇总任务的 ID 从各任务记录的黑名单里剔除；返回受影响任务数。
+
+    exclude_id 用于跳过新建的汇总任务本身：它可能刚好在重下时又拉黑了同一批文件。
+    """
+    if not ids:
+        return 0
+    touched = 0
+    with _TASKS_LOCK:
+        for task in _tasks_load():
+            if lib_id and task.get("library_id") != lib_id:
+                continue
+            if exclude_id and task.get("id") == exclude_id:
+                continue
+            old = task.get("blacklist") or []
+            cur: set[int] = set()
+            for mid in old:
+                try:
+                    cur.add(int(mid))
+                except (TypeError, ValueError):
+                    continue
+            keep = sorted(cur - ids)
+            if len(keep) != len(old):
+                task["blacklist"] = keep
+                task["updated_at"] = _task_now()
+                touched += 1
+        if touched:
+            _tasks_save()
+    return touched
+
+
+def start_aggregate_retry_job(ids: list[int], *, lib_id: str | None = None) -> str | None:
+    """把所有任务遗留的黑名单合并成一个新的顶层任务重新下载。
+
+    与单任务「黑名单转重试」不同：不挂到任何父任务下，单独成一条任务记录，
+    便于在任务清单里看到它自己的统计。建任务成功后，把这些 ID 从各源任务的
+    黑名单里剔除，避免「待处理」永远清不掉。
+    """
+    if not ids:
+        return "没有可重试的黑名单文件"
+    if JOB.running:
+        return "已有任务在运行，请先停止"
+    if CLEANUP.running:
+        return "正在清理收藏，请等删除结束后再重试"
+    problem = precondition_error()
+    if problem:
+        return problem
+    lib = t.get_library(lib_id) if lib_id else None
+    if lib is None:
+        lib = t.active_library()
+    params: dict = {"retry_ids": [int(x) for x in ids], "retry_batch": True}
+    params.update(parse_job_params(params))
+    JOB.control = t.JobControl()
+    JOB.reset("running")
+    task = _task_create(params, lib)
+    with JOB.lock:
+        JOB.task_id = task["id"]
+        JOB.library_id = lib["id"]
+        JOB.library_name = lib["name"]
+    # 先剔除源任务的黑名单，再启动：新任务自己重试中重新拉黑的 ID 不会被误清
+    _clear_blacklist_ids(lib["id"], {int(x) for x in ids}, exclude_id=task["id"])
+    run_job(params, lib)
     return None
 
 
@@ -2269,6 +2352,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json({"ok": True, "count": len(ids), "removed": remove,
                             "all": all_flag, "mode": mode})
+            return
+        if path == "/api/blacklist/retry-all":
+            body = self.read_json()
+            lib_id = str(body.get("library_id") or "").strip() or None
+            lib = t.get_library(lib_id) if lib_id else t.active_library()
+            if lib is None:
+                self.send_error_json("指定的媒体库不存在")
+                return
+            # 黑名单 ID 属于各自的库会话，只能汇总当前这一个库，不能跨库混跑
+            ids = aggregate_blacklist_ids(lib["id"])
+            if not ids:
+                self.send_error_json("当前媒体库没有遗留的黑名单文件")
+                return
+            msg = start_aggregate_retry_job(ids, lib_id=lib["id"])
+            if msg:
+                self.send_error_json(msg)
+                return
+            self.send_json({"ok": True, "count": len(ids)})
             return
         if path == "/api/stop":
             JOB.control.stop()

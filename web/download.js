@@ -53,15 +53,28 @@ function taskMatchFilter(t, key){
   return true;
 }
 let _taskFilterSig = "";
+function taskBlacklistIds(tasks){
+  const ids=new Set();
+  tasks.forEach(t=>(t.blacklist||[]).forEach(mid=>ids.add(mid)));
+  return ids;
+}
 function renderTaskFilters(tasks){
   const box=$("taskFilters"); if(!box) return;
+  const ids=taskBlacklistIds(tasks);
+  const btn=$("btnRetryAllBlacklist");
+  if(btn){
+    const busy=!!(dl.lastJob && TASK_LIVE.has(dl.lastJob.status));
+    btn.textContent=ids.size?`重试全部黑名单（${ids.size}）`:"重试全部黑名单";
+    btn.disabled=!ids.size||busy;
+  }
   const counts = { todo:0, live:0, done:0, all:tasks.length };
   tasks.forEach(t=>{
     if(taskIsTodo(t)) counts.todo++;
     if(taskIsLive(t)) counts.live++;
     if(taskIsDone(t)) counts.done++;
   });
-  const sig = dl.taskFilter+"|"+["todo","live","done","all"].map(k=>counts[k]).join(",");
+  const sig = dl.taskFilter+"|"+["todo","live","done","all"].map(k=>counts[k]).join(",")
+    +"|"+ids.size;
   if(sig===_taskFilterSig) return;   // 轮询期间数字没变就不重建，避免闪动
   _taskFilterSig = sig;
   box.innerHTML = TASK_FILTERS.map(f=>
@@ -364,6 +377,30 @@ async function deleteTask(id){
   if(!d.ok){ toast(d.error||"删除失败"); return; }
   toast("已删除任务记录（本地文件未删除）");
   loadTasks();
+}
+/* 汇总重试：把当前媒体库所有任务遗留的黑名单合并成一个新任务。
+ * 只作用于当前选中的媒体库（黑名单 ID 属于各自的库会话，不能跨库混跑）。 */
+async function retryAllBlacklist(){
+  const lib=$("libSelect").value;
+  if(!lib || lib==="all"){ toast("请先在上方选择一个具体的下载目录"); return; }
+  const ids=taskBlacklistIds(_tasksCache);
+  if(!ids.size){ toast("当前媒体库没有遗留的黑名单文件"); return; }
+  const tip=`将把 ${ids.size} 个黑名单文件合并成一个新的下载任务重新下载，\n`
+    +`并从原任务的黑名单里移除。\n\n确定继续吗？`;
+  if(!confirm(tip)) return;
+  const btn=$("btnRetryAllBlacklist");
+  btn.disabled=true;
+  try{
+    const r=await fetch("/api/blacklist/retry-all",{method:"POST",
+      body:JSON.stringify({library_id:lib})});
+    const d=await r.json();
+    if(!d.ok){ toast(d.error||"重试失败"); return; }
+    dl.selectedTaskId=null;
+    dl.lastKey=""; dl.page=1;
+    toast(`已开始重试 ${d.count} 个黑名单文件`);
+    await loadTasks();
+  }catch(e){ toast("重试失败："+e.message); }
+  finally{ btn.disabled=false; }
 }
 
 function buildKindChips(){
@@ -888,6 +925,7 @@ refreshLibSelect();
 $("btnPause").onclick=togglePause;
 $("btnBlacklistAll").onclick=()=>convertAll(false);
 $("btnUnblacklistAll").onclick=()=>convertAll(true);
+$("btnRetryAllBlacklist").onclick=retryAllBlacklist;
 $("statusFilterBtn").onclick=toggleStatusPop;
 $("colBtn").onclick=toggleColPop;
 /* 列勾选：用 change 事件，避免 label 与 input 双触发导致状态反转 */
