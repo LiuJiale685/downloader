@@ -2647,9 +2647,12 @@ def main() -> None:
     local_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     url = f"http://{local_host}:{args.port}/download.html"
     print(f"服务已启动: {url}")
-    if args.host in ("0.0.0.0", ""):
-        for ip in lan_addresses():
-            print(f"  局域网访问: http://{ip}:{args.port}/download.html")
+    lan_ips = lan_addresses() if args.host in ("0.0.0.0", "") else []
+    for ip in lan_ips:
+        print(f"  局域网访问: http://{ip}:{args.port}/download.html")
+    # 钉钉通知发到手机上，127.0.0.1 打不开，优先用局域网地址（没有则回退本机地址）。
+    notify_url = (f"http://{lan_ips[0]}:{args.port}/download.html"
+                  if lan_ips else url)
     print("  /download.html  下载管理（默认首页）")
     print(f"下载目标库：{target_lib['name']} → {target_lib['path']}")
     print("下载/清理/采集三页可通过左侧栏互相切换。左下「退出服务」或 Ctrl+C 停止")
@@ -2658,7 +2661,7 @@ def main() -> None:
     # 监听器只把资源转发进收藏；入库由对账回调在每次对账后跑一次增量扫描。
     start_watch_listener()
     start_notify_scheduler()
-    notify_startup(url, target_lib)
+    notify_startup(notify_url, target_lib)
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
