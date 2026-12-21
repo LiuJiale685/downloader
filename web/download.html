@@ -86,6 +86,14 @@
           </div>
           <div id="cacheDirHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
         </div>
+        <div class="field" style="flex:1 1 320px"><label for="proxy">代理</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" id="proxy" placeholder="留空 = 自动探测 / 直连"
+              style="flex:1" title="支持 socks5://host:port、http://host:port 或 host:port（默认 socks5）；留空则自动探测本机代理，探测不到就直连。保存前会先检活，配置写入 config.json">
+            <button class="ghost" id="btnSaveProxy" type="button" style="padding:5px 11px">保存</button>
+          </div>
+          <div id="proxyHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+        </div>
         <div class="field" style="margin-left:auto"><label>&nbsp;</label>
           <div style="display:flex;gap:10px">
             <button class="primary" id="btnStart">开始下载</button>

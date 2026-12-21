@@ -916,6 +916,45 @@ async function saveCacheDir(){
 }
 $("btnSaveCache").addEventListener("click",saveCacheDir);
 loadCacheDir();
+
+/* 代理：留空=自动探测/直连；保存前先检活，写入 config.json 并尽量热切换 */
+function renderProxy(d){
+  const hint=$("proxyHint"); if(!hint) return;
+  const conf=(d&&d.configured)||"";
+  const disp=(d&&d.display)||"直连";
+  const alive=!!(d&&d.engine_alive);
+  if(d&&d.error){
+    hint.innerHTML=`配置有误：${escapeHtml(d.error)}`;
+    return;
+  }
+  hint.innerHTML=conf
+    ? `当前代理：${escapeHtml(disp)}${alive?"":"（引擎未启动，下次启动生效）"}`
+    : `未配置，当前：${escapeHtml(disp)}（自动探测）`;
+}
+async function loadProxy(){
+  try{
+    const r=await fetch("/api/proxy"); const d=await r.json();
+    if(!d.ok) return;
+    $("proxy").value=d.configured||"";
+    renderProxy(d);
+  }catch(e){}
+}
+async function saveProxy(){
+  const value=$("proxy").value.trim();
+  const btn=$("btnSaveProxy");
+  btn.disabled=true; btn.textContent="检活…";
+  try{
+    const r=await fetch("/api/proxy",{method:"POST",body:JSON.stringify({proxy:value})});
+    const d=await r.json();
+    if(!d.ok){ toast(d.error||"保存失败"); return; }
+    $("proxy").value=value;
+    await loadProxy();
+    toast(d.message||"已保存");
+  }catch(e){ toast("保存失败："+e.message); }
+  finally{ btn.disabled=false; btn.textContent="保存"; }
+}
+$("btnSaveProxy").addEventListener("click",saveProxy);
+loadProxy();
 $("failClose").onclick=()=>$("failModal").close();
 $("failClose2").onclick=()=>$("failModal").close();
 $("failModal").addEventListener("click",e=>{ if(e.target===$("failModal")) $("failModal").close(); });
