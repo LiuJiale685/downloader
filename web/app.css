@@ -532,6 +532,58 @@ dialog.modal dd { margin: 0; word-break: break-all; }
 }
 .chk-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
 .chk-inline input { accent-color: var(--accent); }
+
+/* 卡片标题行 */
+.card-head {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.card-head > b { font-size: 14px; font-weight: 600; }
+.card-head > .muted { font-size: 11.5px; }
+
+/* 配置分组 */
+.cfg-group + .cfg-group { margin-top: 16px; padding-top: 16px; border-top: 1px dashed var(--line); }
+.cfg-title {
+  font-size: 12px; color: var(--muted); letter-spacing: .5px;
+  margin-bottom: 10px;
+}
+.cfg-grid {
+  display: grid; gap: 12px 14px;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  align-items: end;
+}
+.cfg-grid .field.wide { grid-column: span 2; min-width: 0; }
+.cfg-grid .field > select,
+.cfg-grid .field > input { width: 100%; }
+
+@media (max-width: 640px) {
+  .cfg-grid { grid-template-columns: 1fr; }
+  .cfg-grid .field.wide { grid-column: span 1; }
+  .cfg-actions-group:last-child { margin-left: 0; }
+}
+
+/* 折叠的服务级设置 */
+.cfg-fold {
+  margin-top: 16px; padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+.cfg-fold > summary {
+  cursor: pointer; font-size: 12px; color: var(--muted);
+  list-style: none; padding: 4px 0; user-select: none;
+}
+.cfg-fold > summary::-webkit-details-marker { display: none; }
+.cfg-fold > summary::before { content: "▸ "; }
+.cfg-fold[open] > summary::before { content: "▾ "; }
+.cfg-fold > summary:hover { color: var(--text); }
+.cfg-fold > .cfg-grid { margin-top: 12px; }
+
+/* 底部操作区 */
+.cfg-actions {
+  display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap;
+  margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line);
+}
+.cfg-actions-group { display: flex; gap: 8px; flex-wrap: wrap; }
+.cfg-actions-group:last-child { margin-left: auto; }
 .vgroup { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; }
 .vgroup-head { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
 .vcards { display: flex; gap: 12px; flex-wrap: wrap; }

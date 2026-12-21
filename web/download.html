@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -32,82 +32,107 @@
   </div>
   <div style="padding:20px 22px 70px">
     <section class="card">
-      <div class="stats" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <div class="card-head">
         <b>任务记录</b>
+        <span class="muted">程序退出后任务仍会保留，可在这里选择「继续」</span>
         <div class="chips" id="taskFilters" style="margin-left:auto"></div>
         <button class="ghost" id="btnRetryAllBlacklist" type="button" disabled
           style="padding:5px 12px"
           title="把当前媒体库所有任务记录里遗留的黑名单文件合并成一个新的下载任务">重试全部黑名单</button>
       </div>
-      <div class="muted" id="tasksHint" style="font-size:11.5px;margin-top:6px">
-        程序退出后任务仍会保留，可在这里选择「继续」</div>
-      <div id="taskList" style="margin-top:6px">
+      <div id="taskList">
         <div class="muted" style="font-size:12px;padding:6px 0">加载中...</div>
       </div>
     </section>
     <section class="card">
-      <div class="row">
-        <div class="field"><label for="since">开始日期</label><input type="date" id="since"></div>
-        <div class="field"><label for="until">结束日期</label><input type="date" id="until"></div>
-        <div class="field"><label for="maxSize">单文件上限（MB）</label>
-          <input type="number" id="maxSize" min="0" step="1" placeholder="不限"></div>
-        <div class="field"><label for="limit">最多处理条数</label>
-          <input type="number" id="limit" min="1" step="1" placeholder="不限"></div>
-        <div class="field" style="flex:1 1 260px"><label for="libSelect">下载目录（媒体库）</label>
-          <div style="display:flex;gap:8px;align-items:center">
-            <select id="libSelect" style="flex:1"></select>
-          </div>
-          <div id="libPath" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+      <div class="card-head">
+        <b>下载任务</b>
+        <span class="muted">留空表示不限；参数随任务保存，运行中修改并发/停滞/尝试次数会立即生效</span>
+      </div>
+      <div class="cfg-group">
+        <div class="cfg-title">下载范围</div>
+        <div class="cfg-grid">
+          <div class="field"><label for="since">开始日期</label><input type="date" id="since"></div>
+          <div class="field"><label for="until">结束日期</label><input type="date" id="until"></div>
+          <div class="field"><label for="maxSize">单文件上限（MB）</label>
+            <input type="number" id="maxSize" min="0" step="1" placeholder="不限"></div>
+          <div class="field"><label for="limit">最多处理条数</label>
+            <input type="number" id="limit" min="1" step="1" placeholder="不限"></div>
+          <div class="field"><label>已有文件</label>
+            <label class="chk-inline"><input type="checkbox" id="overwrite"> 覆盖已有文件</label></div>
+          <div class="field wide"><label>类型</label><div class="chips" id="kindChips"></div></div>
         </div>
-        <div class="field"><label for="concurrency">并行下载数</label>
-          <input type="number" id="concurrency" min="1" max="16" step="1" value="2"
-            title="同时下载的文件数，默认 2，范围 1~16；下载过程中修改会立即生效，过高可能触发 Telegram 限流"></div>
-        <div class="field"><label for="stallTimeout">停滞判定（秒）</label>
-          <input type="number" id="stallTimeout" min="10" max="3600" step="10" value="60"
-            title="连续这么久没有任何下载进度就判定停滞并重试；随任务保存，运行中修改立即生效并写回任务快照"></div>
-        <div class="field"><label for="maxAttempts">单文件尝试次数</label>
-          <input type="number" id="maxAttempts" min="1" max="10" step="1" value="2"
-            title="单个文件首轮最多尝试几次，限流等待不计入；随任务保存，运行中修改立即生效并写回任务快照"></div>
-        <div class="field"><label for="failAction">失败处理</label>
-          <select id="failAction"
-            title="达到停滞判定且尝试次数耗尽后：加入黑名单=本次任务不再下载；重试=进入失败重试队列。随任务保存">
-            <option value="blacklist" selected>加入黑名单</option>
-            <option value="retry">重试</option>
-          </select></div>
-        <div class="field"><label>类型</label><div class="chips" id="kindChips"></div></div>
-        <div class="field"><label>&nbsp;</label>
-          <label style="display:flex;gap:7px;align-items:center;color:var(--muted)">
-            <input type="checkbox" id="overwrite" style="width:auto"> 覆盖已有文件</label></div>
-        <div class="field" style="flex:1 1 320px"><label for="cacheDir">文件缓存目录</label>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input type="text" id="cacheDir" placeholder="留空 = tdlib_db/files"
-              style="flex:1" title="TDLib 下载中转目录，只放临时文件；登录态与消息库始终在 tdlib_db/。改完需重启服务生效">
-            <button class="ghost" id="btnSaveCache" type="button" style="padding:5px 11px">保存</button>
+      </div>
+
+      <div class="cfg-group">
+        <div class="cfg-title">下载目录</div>
+        <div class="cfg-grid">
+          <div class="field wide"><label for="libSelect">媒体库</label>
+            <select id="libSelect"></select>
+            <div id="libPath" class="muted" style="font-size:11.5px;margin-top:4px"></div>
           </div>
-          <div id="cacheDirHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
         </div>
-        <div class="field" style="flex:1 1 320px"><label for="proxy">代理</label>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input type="text" id="proxy" placeholder="留空 = 自动探测 / 直连"
-              style="flex:1" title="支持 socks5://host:port、http://host:port 或 host:port（默认 socks5）；留空则自动探测本机代理，探测不到就直连。保存前会先检活，配置写入 config.json">
-            <button class="ghost" id="btnSaveProxy" type="button" style="padding:5px 11px">保存</button>
+      </div>
+
+      <div class="cfg-group">
+        <div class="cfg-title">下载与失败处理</div>
+        <div class="cfg-grid">
+          <div class="field"><label for="concurrency">并行下载数</label>
+            <input type="number" id="concurrency" min="1" max="16" step="1" value="2"
+              title="同时下载的文件数，默认 2，范围 1~16；下载过程中修改会立即生效，过高可能触发 Telegram 限流"></div>
+          <div class="field"><label for="stallTimeout">停滞判定（秒）</label>
+            <input type="number" id="stallTimeout" min="10" max="3600" step="10" value="60"
+              title="连续这么久没有任何下载进度就判定停滞并重试；随任务保存，运行中修改立即生效并写回任务快照"></div>
+          <div class="field"><label for="maxAttempts">单文件尝试次数</label>
+            <input type="number" id="maxAttempts" min="1" max="10" step="1" value="2"
+              title="单个文件首轮最多尝试几次，限流等待不计入；随任务保存，运行中修改立即生效并写回任务快照"></div>
+          <div class="field"><label for="failAction">失败处理</label>
+            <select id="failAction"
+              title="达到停滞判定且尝试次数耗尽后：加入黑名单=本次任务不再下载；重试=进入失败重试队列。随任务保存">
+              <option value="blacklist" selected>加入黑名单</option>
+              <option value="retry">重试</option>
+            </select></div>
+        </div>
+      </div>
+
+      <details class="cfg-fold">
+        <summary>服务设置 · 缓存目录与代理</summary>
+        <div class="cfg-grid">
+          <div class="field wide"><label for="cacheDir">文件缓存目录</label>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="text" id="cacheDir" placeholder="留空 = tdlib_db/files" style="flex:1"
+                title="TDLib 下载中转目录，只放临时文件；登录态与消息库始终在 tdlib_db/。改完需重启服务生效">
+              <button class="ghost" id="btnSaveCache" type="button" style="padding:5px 11px">保存</button>
+            </div>
+            <div id="cacheDirHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
           </div>
-          <div id="proxyHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+          <div class="field wide"><label for="proxy">代理</label>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="text" id="proxy" placeholder="留空 = 自动探测 / 直连" style="flex:1"
+                title="支持 socks5://host:port、http://host:port 或 host:port（默认 socks5）；留空则自动探测本机代理，探测不到就直连。保存前会先检活，配置写入 config.json">
+              <button class="ghost" id="btnSaveProxy" type="button" style="padding:5px 11px">保存</button>
+            </div>
+            <div id="proxyHint" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+          </div>
         </div>
-        <div class="field" style="margin-left:auto"><label>&nbsp;</label>
-          <div style="display:flex;gap:10px">
-            <button class="primary" id="btnStart">开始下载</button>
-            <button class="ghost" id="btnIncremental"
-              title="从新到旧扫描，追平上次已入库的最大消息即停，只下载新内容（适合采集转发后定期入库）">增量下载</button>
-            <button class="ghost" id="btnPause" disabled
-              title="暂停后可随时继续；在途文件会停下并保留断点">暂停下载</button>
-            <button class="ghost" id="btnBlacklistAll" disabled
-              title="把当前所有失败文件加入黑名单；任何时候可用，任务运行中也会立即中止并跳过">失败转黑名单</button>
-            <button class="ghost" id="btnUnblacklistAll" disabled
-              title="把当前所有黑名单文件移出并重新下载；任务运行中立即入队，已结束则重开这些文件">黑名单转重试</button>
-            <button class="danger" id="btnStop" disabled
-              title="结束本次下载会停止在途文件并保留断点，随后显示失败清单">结束本次下载</button>
-          </div></div>
+      </details>
+
+      <div class="cfg-actions">
+        <div class="cfg-actions-group">
+          <button class="primary" id="btnStart">开始下载</button>
+          <button class="ghost" id="btnIncremental"
+            title="从新到旧扫描，追平上次已入库的最大消息即停，只下载新内容（适合采集转发后定期入库）">增量下载</button>
+        </div>
+        <div class="cfg-actions-group">
+          <button class="ghost" id="btnPause" disabled
+            title="暂停后可随时继续；在途文件会停下并保留断点">暂停下载</button>
+          <button class="ghost" id="btnBlacklistAll" disabled
+            title="把当前所有失败文件加入黑名单；任何时候可用，任务运行中也会立即中止并跳过">失败转黑名单</button>
+          <button class="ghost" id="btnUnblacklistAll" disabled
+            title="把当前所有黑名单文件移出并重新下载；任务运行中立即入队，已结束则重开这些文件">黑名单转重试</button>
+          <button class="danger" id="btnStop" disabled
+            title="结束本次下载会停止在途文件并保留断点，随后显示失败清单">结束本次下载</button>
+        </div>
       </div>
     </section>
     <section class="card">
