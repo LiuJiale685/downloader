@@ -38,6 +38,18 @@ try{
 }catch(e){ /* 存储不可用时按默认 */ }
 
 function taskHasBlacklist(t){ return (t.blacklist||[]).length>0; }
+/* 判重口径拆两段：pre=下载前命中（已有记录/克隆/归档），post=下载完算 sha 才发现重复。
+ * 旧记录只有合并的 deduped，整体算下载前命中。plain 是扣掉判重后的普通跳过，
+ * 与通知「跳过」口径一致，三者互斥。 */
+function dedupCounts(src){
+  const s=src||{};
+  let pre=Number(s.dedup_pre||0), post=Number(s.dedup_post||0);
+  const skipped=Number(s.skipped||0);
+  if(!pre && !post) pre=Number(s.deduped||0);
+  pre=Math.min(pre,skipped);
+  post=Math.min(post,Math.max(0,skipped-pre));
+  return {pre,post,plain:Math.max(0,skipped-pre-post)};
+}
 function taskIsLive(t){ return TASK_LIVE.has(t.status); }
 function taskIsDone(t){
   return t.status==="done" && !t.unfinished && !taskHasBlacklist(t);
@@ -212,6 +224,7 @@ function selectTask(id){
  * 顶部「失败转黑名单 / 黑名单转重试」随之作用在该任务上。 */
 function renderHistTask(t,job){
   const s=t.stats||{}, bl=(t.blacklist||[]).length;
+  const d=dedupCounts(s);
   const total=s.total!=null?s.total:0, checked=s.checked||0;
   const busy=!!(job&&TASK_LIVE.has(job.status));
   // 轮询每秒都会走到这里；同一任务同一份数据不必重绘（避免列表闪动）
@@ -223,8 +236,9 @@ function renderHistTask(t,job){
   pill.textContent=taskState(t);
   $("counterRow").innerHTML=[["任务",t.name||"未命名任务"],
     ["已完成",`${checked}/${s.total!=null?s.total:"?"}`],
-    ["下载",s.downloaded||0],["跳过",s.skipped||0],["超大",s.too_large||0],
-    ["取消",s.cancelled||0],["失败",s.failed||0],["拉黑",bl],
+    ["下载",s.downloaded||0],["跳过",d.plain],
+    ["判重跳过",d.pre],["下载后 hash 判重",d.post],
+    ["超大",s.too_large||0],["取消",s.cancelled||0],["失败",s.failed||0],["拉黑",bl],
     ["重试轮次",s.retry_rounds||0],["目录",t.library_name||"—"]]
     .map(([k,v])=>`<span>${k} <b>${escapeHtml(v)}</b></span>`).join("");
   $("estimateRow").style.display="none";
@@ -278,11 +292,13 @@ function showTaskDetail(id){
   const checked=live?(live.checked||0):(s.checked||0);
   const total=live&&live.total!=null?live.total:(s.total!=null?s.total:"?");
   const blacklisted=liveBlacklisted!=null?liveBlacklisted:(s.blacklisted!=null?s.blacklisted:(t.blacklist||[]).length);
+  const d=dedupCounts(live?live.counters:s);
   $("taskTitle").textContent="任务详情 · "+(t.name||"未命名任务");
   $("taskSummary").innerHTML=[
     ["状态",taskState(t)],
     ["完成",`${checked}/${total}`],
-    ["下载",n("downloaded")],["跳过",n("skipped")],["拉黑",blacklisted],
+    ["下载",n("downloaded")],["跳过",d.plain],
+    ["判重跳过",d.pre],["下载后 hash 判重",d.post],["拉黑",blacklisted],
     ["失败",n("failed")],["超大",n("too_large")],["取消",n("cancelled")],
     ["重试轮次",s.retry_rounds||0],["补回",s.recovered||0],["剩余",t.unfinished||0],
   ].map(([k,v])=>`<span>${k} <b>${escapeHtml(v)}</b></span>`).join("");
@@ -633,9 +649,11 @@ function renderJob(job){
   pill.className="pill "+(busy?"run":job.status==="done"?"ok":job.status==="error"?"err":"");
   pill.textContent=STATE_LABEL[job.status]||job.status;
   const c=job.counters||{};
+  const dd=dedupCounts(c);
   $("counterRow").innerHTML=[["文件",job.total||0],["已处理",job.checked||0],
     ["剩余",job.remaining!=null?job.remaining:0],["下载",c.downloaded||0],
-    ["跳过",c.skipped||0],["拉黑",blacklistedCount],
+    ["跳过",dd.plain],["判重跳过",dd.pre],["下载后 hash 判重",dd.post],
+    ["拉黑",blacklistedCount],
     ["超大",c.too_large||0],["取消",c.cancelled||0],["失败",c.failed||0],
     ["速度",fmtSpeed(job.speed)],["预计剩余",job.eta!=null?fmtEta(job.eta):"—"],
     ["并发",job.concurrency||"—"],

@@ -49,7 +49,8 @@ BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
 COUNTER_KEYS = ("downloaded", "skipped", "failed", "blacklisted",
-                "too_large", "cancelled", "indexed", "untagged")
+                "too_large", "cancelled", "indexed", "untagged",
+                "dedup_pre", "dedup_post")
 FAIL_ACTIONS = ("blacklist", "retry")  # 失败去向：加入黑名单 / 进失败重试（互斥）
 SPEED_WINDOW = 5.0        # 速度统计的滑动窗口（秒），覆盖几个 512KB 分块，抹平分块锯齿
 SPEED_MIN_INTERVAL = 0.4  # 两次速度更新的最小间隔，避免多客户端轮询时过度平滑
@@ -1242,6 +1243,8 @@ def _task_event(task_id: str | None, name: str, payload: dict) -> None:
             stats["recovered"] = payload.get("recovered", 0)
             stats["blacklisted"] = payload.get("blacklisted", 0)
             stats["deduped"] = payload.get("deduped", 0)
+            stats["dedup_pre"] = payload.get("dedup_pre", 0)
+            stats["dedup_post"] = payload.get("dedup_post", 0)
             task["message"] = _summary_message(payload)
             force = True
         if force or time.monotonic() - (task.get("_last_write") or 0.0) >= TASK_WRITE_INTERVAL:
@@ -1326,6 +1329,8 @@ def _retry_event(parent_id: str, retry_id: str, name: str, payload: dict) -> Non
             stats["recovered"] = payload.get("recovered", 0)
             stats["blacklisted"] = payload.get("blacklisted", 0)
             stats["deduped"] = payload.get("deduped", 0)
+            stats["dedup_pre"] = payload.get("dedup_pre", 0)
+            stats["dedup_post"] = payload.get("dedup_post", 0)
             retry["message"] = _summary_message(payload)
             force = True
         elif name in ("retry_queue", "retry_wait", "retry_round"):
@@ -1367,6 +1372,8 @@ def _notify_job_done(task: dict | None, summary: dict | None = None,
         stats = (task or {}).get("stats") or {}
         payload = {"failed": stats.get("failed", 0), "downloaded": stats.get("downloaded", 0),
                    "skipped": stats.get("skipped", 0), "deduped": stats.get("deduped", 0),
+                   "dedup_pre": stats.get("dedup_pre", 0),
+                   "dedup_post": stats.get("dedup_post", 0),
                    "indexed": stats.get("indexed", 0),
                    "untagged": stats.get("untagged", 0),
                    "too_large": stats.get("too_large", 0),

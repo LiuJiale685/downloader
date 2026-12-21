@@ -7,7 +7,8 @@
   ① 静默时段（如 20:00–07:00，支持跨零点）优先级最高，期间一律不发，
      包括「发送测试消息」与「服务启动通知」（起止相同表示不设静默）；
   ② 小时进度通知只在有活动（任务在跑或有新增内容）时发，间隔可配；
-  ③ 每个下载任务结束都发一条完成通知（总计 / 跳过 / hash 判重 / 黑名单 / 有效）；
+  ③ 每个下载任务结束都发一条完成通知（总计 / 跳过 / 判重跳过 / 下载后 hash
+     判重 / 黑名单 / 有效）；
   ④ 每个采集对账窗口发一条对账通知（命中 / 重复）；
   ⑤ 服务启动就绪时发一条启动通知（机器名 / 访问地址 / 媒体库 / 采集监听 /
      待继续任务 / 可黑名单转重试的文件数 / 启动健康自检结果）。
@@ -332,20 +333,28 @@ def build_hourly(now: datetime, stats: dict, job: dict | None,
 # 任务完成通知（每个下载任务结束时单独发一条）
 # --------------------------------------------------------------------------- #
 def job_counts(summary: dict) -> dict:
-    """把任务 summary 折成「总计 / 跳过 / hash 判重 / 黑名单 / 有效」五个数。
+    """把任务 summary 折成「总计 / 跳过 / 判重跳过 / 下载后 hash 判重 / 黑名单 / 有效」。
 
-    口径：summary 的 skipped 已不含黑名单；判重（deduped）是其中的子集，
-    三者互斥。有效 = 总计 - 跳过 - 黑名单。
+    口径：summary 的 skipped 已不含黑名单；判重是 skipped 的子集，拆成
+    dedup_pre（下载前命中：已有记录/克隆/归档）与 dedup_post（下载完算 sha
+    才发现重复）两段；plain_skip 是剩下的普通跳过。有效 = 总计 - 跳过 - 黑名单。
     """
     total = int(summary.get("files") or summary.get("total") or 0)
     skipped = int(summary.get("skipped") or 0)
-    deduped = min(int(summary.get("deduped") or 0), skipped)
+    dedup_pre = int(summary.get("dedup_pre") or 0)
+    dedup_post = int(summary.get("dedup_post") or 0)
+    if not (dedup_pre or dedup_post):  # 旧记录只有合并口径，整体算下载前命中
+        dedup_pre = min(int(summary.get("deduped") or 0), skipped)
+    dedup_pre = min(dedup_pre, skipped)
+    dedup_post = min(dedup_post, max(0, skipped - dedup_pre))
     blacklisted = int(summary.get("blacklisted") or 0)
-    plain_skip = max(0, skipped - deduped)
+    plain_skip = max(0, skipped - dedup_pre - dedup_post)
     return {
         "total": total,
         "skipped": plain_skip,
-        "deduped": deduped,
+        "dedup_pre": dedup_pre,
+        "dedup_post": dedup_post,
+        "deduped": dedup_pre + dedup_post,
         "blacklisted": blacklisted,
         "effective": max(0, total - skipped - blacklisted),
     }
@@ -376,7 +385,9 @@ def build_job_done(now: datetime, summary: dict, *, library_name: str | None = N
     c = job_counts(summary)
     lines += ["", "**统计**",
               f"- 总计 {c['total']:,} 个，跳过 {c['skipped']:,} 个，"
-              f"hash 判重 {c['deduped']:,} 个，黑名单 {c['blacklisted']:,} 个",
+              f"判重跳过 {c['dedup_pre']:,} 个，"
+              f"下载后 hash 判重 {c['dedup_post']:,} 个，"
+              f"黑名单 {c['blacklisted']:,} 个",
               f"- 有效 {c['effective']:,} 个"]
 
     parts = [f"下载 {int(summary.get('downloaded', 0)):,}",

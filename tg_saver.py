@@ -1416,6 +1416,9 @@ async def execute_job(
         counters = {
             "downloaded": 0, "skipped": 0, "failed": 0, "blacklisted": 0,
             "too_large": 0, "cancelled": 0, "indexed": 0, "untagged": 0,
+            # 判重拆分：dedup_pre 下载前命中（已有记录/克隆/归档），
+            # dedup_post 下载完算 sha 才发现重复；两者都是 skipped 的子集。
+            "dedup_pre": 0, "dedup_post": 0,
         }
         indexed_ids.clear()
         total = len(targets)
@@ -1477,6 +1480,8 @@ async def execute_job(
                         dedup_status: str | None = None
                         if not overwrite and _a_record_exists(conn, it):
                             info["status"] = "exists"
+                            info["dedup"] = True  # A 库已有记录：下载前判重跳过
+                            info["dedup_stage"] = "pre"
                             counter_key = "skipped"
                         elif no_media:
                             info["status"] = "skipped"
@@ -1494,11 +1499,15 @@ async def execute_job(
                                         if _clone_as(target, source):
                                             dedup_status = "exists"  # 克隆成功，等同已存在
                                             sha_hint = dup_sha
-                                            info["dedup"] = True  # hash 判重命中，通知单独计数
+                                            # 下载前判重命中（克隆），单独计数
+                                            info["dedup"] = True
+                                            info["dedup_stage"] = "pre"
                                         # 克隆失败（跨卷/占用）落回正常下载
                                     elif branch == "archived":
                                         dedup_status = "archived"  # 内容在归档包，不落库
-                                        info["dedup"] = True  # 归档命中同属 hash 判重
+                                        # 归档命中同属下载前判重
+                                        info["dedup"] = True
+                                        info["dedup_stage"] = "pre"
                             if dedup_status == "exists":
                                 info["status"] = "exists"
                                 counter_key = "skipped"
@@ -1565,6 +1574,7 @@ async def execute_job(
                             # 只是统计口径修正，记录仍按本 msg_id 保留。
                             info["status"] = "exists"
                             info["dedup"] = True
+                            info["dedup_stage"] = "post"
                             counter_key = "skipped"
                         if indexed_sha and msg is not None:
                             # 缩略图跟着库走：媒体文件以后迁走，浏览页仍能看个大概。
@@ -1610,9 +1620,12 @@ async def execute_job(
                     return "paused"
 
                 async with state_lock:
+                    stage = info.get("dedup_stage")
                     if phase == "first":
                         checked += 1
                         counters[counter_key] += 1
+                        if stage:
+                            counters["dedup_" + stage] += 1
                         if indexed:
                             indexed_ids.add(it["id"])
                             counters["indexed"] += 1
@@ -1908,6 +1921,9 @@ async def execute_job(
     def _count(*statuses: str | None) -> int:
         return sum(1 for f in final_files if f.get("status") in statuses)
 
+    def _dedup(stage: str) -> int:
+        return sum(1 for f in final_files if f.get("dedup_stage") == stage)
+
     summary = {
         "messages": len(items),
         "files": total,
@@ -1915,6 +1931,9 @@ async def execute_job(
         "skipped": _count("exists", "skipped", "deleted_remote", "archived"),
         "blacklisted": _count("blacklisted"),
         "deduped": sum(1 for f in final_files if f.get("dedup")),
+        # 判重拆两段：下载前命中 / 下载后 sha 命中（通知与面板分别展示）
+        "dedup_pre": _dedup("pre"),
+        "dedup_post": _dedup("post"),
         "failed": _count("failed", "missing"),
         "too_large": _count("too_large"),
         "cancelled": _count("cancelled"),
