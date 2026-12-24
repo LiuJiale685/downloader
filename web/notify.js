@@ -4,9 +4,13 @@
  *   GET  /api/notify/status  当前 notify 配置（secret 只回传是否已设置）+ 调度线程状态
  *   POST /api/notify/config  保存配置并热重启调度线程
  *   POST /api/notify/test    用页面当前填写的值发一条测试消息
+ *   POST /api/health/check   立即跑一轮自检，结果只回页面（不发钉钉）
  */
 
-const nv = { timer:null, filled:false, busy:false };
+const nv = { timer:null, filled:false, busy:false, healthBusy:false };
+
+const HEALTH_LABEL = { ok:"正常", warn:"注意", fail:"异常" };
+const HEALTH_CLASS = { ok:"ok", warn:"warn", fail:"err" };
 
 function statBits(pairs){
   return pairs.map(([k,v]) => `<span>${escapeHtml(k)} <b>${v}</b></span>`).join("");
@@ -111,6 +115,54 @@ function showResult(ok, text){
     : `<div class="pill err">${escapeHtml(text)}</div>`;
 }
 
+function renderHealth(d){
+  const checks = d.checks || [];
+  const bits = [];
+  bits.push(d.status === "ok"
+    ? `<span class="pill ok">总体正常</span>`
+    : `<span class="pill ${HEALTH_CLASS[d.status] || "warn"}">总体${HEALTH_LABEL[d.status] || d.status}</span>`);
+  bits.push(`<span class="muted">${escapeHtml(d.summary || "")}${
+    d.proxy ? " · 代理 " + escapeHtml(d.proxy) : ""}</span>`);
+  checks.forEach(c => {
+    const cls = HEALTH_CLASS[c.status] || "";
+    bits.push(`<span class="pill ${cls}" title="${escapeHtml(c.detail)}">${
+      escapeHtml(c.name)}：${escapeHtml(HEALTH_LABEL[c.status] || c.status)}</span>`);
+  });
+  $("healthRow").innerHTML = bits.join(" ");
+  const details = checks.filter(c => c.status !== "ok")
+    .map(c => `${c.name} —— ${c.detail}`);
+  if(details.length){
+    const box = document.createElement("div");
+    box.className = "muted";
+    box.style.cssText = "font-size:12px;margin-top:10px;line-height:1.75;flex-basis:100%";
+    box.textContent = details.join("；");
+    $("healthRow").appendChild(box);
+  }
+}
+
+async function runHealthCheck(){
+  if(nv.healthBusy) return;
+  nv.healthBusy = true;
+  const btn = $("btnHealthCheck");
+  btn.disabled = true;
+  btn.textContent = "自检中…";
+  $("healthRow").innerHTML = `<span class="muted">正在自检（联网校验最多几秒）…</span>`;
+  try{
+    const r = await fetch("/api/health/check", {method:"POST"});
+    const d = await r.json();
+    if(!d.ok){ $("healthRow").innerHTML =
+      `<span class="pill err">${escapeHtml(d.error || "自检失败")}</span>`; return; }
+    renderHealth(d);
+    toast("自检完成", 1800);
+  }catch(e){
+    $("healthRow").innerHTML = `<span class="pill err">自检失败：${escapeHtml(e.message)}</span>`;
+  }finally{
+    nv.healthBusy = false;
+    btn.disabled = false;
+    btn.textContent = "立即自检";
+  }
+}
+
 async function saveConfig(){
   const body = payload();
   if(body.enabled && !body.webhook_url){
@@ -186,6 +238,7 @@ function init(){
   $("btnRefresh").onclick = () => { loadStatus(); toast("已刷新", 1200); };
   $("btnNotifySave").onclick = saveConfig;
   $("btnNotifyTest").onclick = sendTest;
+  $("btnHealthCheck").onclick = runHealthCheck;
   $("btnClearSecret").onclick = clearSecret;
   ["cfgEnabled","cfgWebhook","cfgSecret","cfgMobiles","cfgAtAll","cfgOnJobDone",
    "cfgOnReconcile","cfgOnStartup","cfgQuietStart","cfgQuietEnd","cfgInterval",

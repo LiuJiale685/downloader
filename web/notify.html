@@ -144,6 +144,19 @@
         多少分钟内仍可发送（服务重启或短暂抖动时补发），超过就跳过该整点。</p>
     </section>
 
+    <!-- 服务自检 -->
+    <section class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <b style="font-size:13px">服务自检</b>
+        <span class="muted" style="font-size:12px">与启动自检同一套检查，结果只在本页显示，不发钉钉</span>
+        <button class="ghost" id="btnHealthCheck" style="margin-left:auto;padding:5px 12px">立即自检</button>
+      </div>
+      <div class="stats" id="healthRow"><span class="muted">—</span></div>
+      <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
+        检查代理端口、经代理到 Telegram 的连通性、TDLib 连接状态、目录可写与磁盘空间、媒体库、采集配置。<br>
+        启动自检总体异常时，服务会在 5 分钟后自动再自检一次，并把复检结果同样发到钉钉（静默时段内不发）。</p>
+    </section>
+
     <!-- 配置摘要 -->
     <section class="card" style="padding:0;overflow:hidden">
       <div style="padding:14px 16px 8px;display:flex;align-items:center;gap:10px">

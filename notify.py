@@ -11,7 +11,9 @@
      判重 / 黑名单 / 有效）；
   ④ 每个采集对账窗口发一条对账通知（命中 / 重复）；
   ⑤ 服务启动就绪时发一条启动通知（机器名 / 访问地址 / 媒体库 / 采集监听 /
-     待继续任务 / 可黑名单转重试的文件数 / 启动健康自检结果）。
+     待继续任务 / 可黑名单转重试的文件数 / 启动健康自检结果）；
+  ⑥ 启动自检总体异常时，5 分钟后再自检一次，并把复检结果同样发到钉钉
+     （静默时段内仍不发）。
 
 统计口径：
 - 下载进度按「内容」去重：files 表按 sha256 聚合，同一内容多条消息只算一次；
@@ -545,6 +547,29 @@ def send_startup_async(cfg: dict, **kwargs) -> bool:
         return False
     return _send_async("notify-startup", cfg,
                        lambda: build_startup(datetime.now(), cfg=cfg, **kwargs))
+
+
+def build_health_recheck(now: datetime, health: dict,
+                         delay_min: int = 5) -> tuple[str, str]:
+    """启动自检异常后的复检通知：只列异常/注意项与通过项名字。"""
+    title = f"启动自检复检 {now:%m-%d %H:%M}"
+    lines = [f"### {title}", "",
+             f"- 首次自检异常，{delay_min} 分钟后自动复检",
+             "", "**复检结果**"]
+    lines += _health_lines(health)
+    return title, "\n".join(lines)
+
+
+def send_health_recheck_async(cfg: dict, health: dict,
+                              delay_min: int = 5) -> bool:
+    """自检复检通知：静默时段内不发（与其它通知口径一致）。"""
+    if not startup_enabled(cfg):
+        return False
+    if in_quiet_hours(cfg, datetime.now()):
+        logger.info("静默时段，跳过自检复检通知")
+        return False
+    return _send_async("notify-health-recheck", cfg, lambda: build_health_recheck(
+        datetime.now(), health, delay_min))
 
 
 def _bot_of(cfg: dict) -> DingTalkBot:

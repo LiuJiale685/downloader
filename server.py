@@ -384,6 +384,7 @@ def _watch_engine():
 
 
 WATCH_PROBE_LOCK = threading.Lock()  # 串行化检测：避免并发点按钮把 TDLib 请求打乱
+HEALTH_LOCK = threading.Lock()  # 手动自检串行化：避免并发点击重复跑联网校验
 
 
 def watch_probe(body: dict) -> dict:
@@ -696,10 +697,47 @@ def _startup_backlog(target_lib: dict | None) -> tuple[dict, dict]:
     return resume, blacklist
 
 
+TARGET_LIB: dict | None = None  # 启动时确定的下载目标库，页面「立即自检」复用
+HEALTH_RECHECK_DELAY = 5 * 60  # 启动自检异常后多久复检一次（秒）
+
+
+def _log_health(tag: str, health: dict) -> None:
+    print(f"  {tag}：{health_mod.summary(health)}")
+    for c in health["checks"]:
+        if c["status"] != "ok":
+            print(f"  ! {c['name']}：{c['detail']}")
+
+
+def run_health_checks(*, cfg: dict | None = None,
+                      target_lib: dict | None = None) -> dict:
+    """跑一轮自检，返回 {"status","checks","proxy"}；参数缺省取当前运行状态。"""
+    return health_mod.run_startup_checks(
+        cfg=cfg if cfg is not None else t.load_config(),
+        target_lib=target_lib if target_lib is not None else TARGET_LIB)
+
+
+def _schedule_health_recheck() -> None:
+    """启动自检异常时，delay 后再跑一次自检并把结果发钉钉。"""
+    def worker() -> None:
+        try:
+            health = run_health_checks()
+            _log_health("自检复检", health)
+            cfg = notify_mod.normalize_config(t.load_config().get("notify"))
+            notify_mod.send_health_recheck_async(
+                cfg, health, delay_min=HEALTH_RECHECK_DELAY // 60)
+        except Exception as exc:  # 复检失败只记日志，不影响服务
+            print(f"  ! 自检复检失败：{exc}")
+
+    timer = threading.Timer(HEALTH_RECHECK_DELAY, worker)
+    timer.daemon = True
+    timer.start()
+
+
 def notify_startup(url: str, target_lib: dict | None) -> None:
     """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。
 
     启动健康自检也在后台线程里跑：代理不可用时要重试，不能拖慢开服。
+    自检总体异常时 5 分钟后再自检一次，并把结果同样发钉钉。
     """
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not notify_mod.startup_enabled(cfg):
@@ -710,12 +748,8 @@ def notify_startup(url: str, target_lib: dict | None) -> None:
 
     def worker() -> None:
         try:
-            health = health_mod.run_startup_checks(
-                cfg=t.load_config(), target_lib=target_lib)
-            print(f"  启动自检：{health_mod.summary(health)}")
-            for c in health["checks"]:
-                if c["status"] != "ok":
-                    print(f"  ! {c['name']}：{c['detail']}")
+            health = run_health_checks(cfg=t.load_config(), target_lib=target_lib)
+            _log_health("启动自检", health)
         except Exception as exc:  # 自检失败只丢这一段，不影响启动通知本身
             print(f"  ! 启动自检失败：{exc}")
             health = None
@@ -743,6 +777,9 @@ def notify_startup(url: str, target_lib: dict | None) -> None:
                 blacklist=blacklist)
         except Exception as exc:  # 通知失败绝不影响服务启动
             print(f"  ! 启动通知发送失败：{exc}")
+        if health is not None and health.get("status") == health_mod.FAIL:
+            print(f"  · 启动自检异常，{HEALTH_RECHECK_DELAY // 60} 分钟后复检")
+            _schedule_health_recheck()
 
     threading.Thread(target=worker, daemon=True, name="startup-notify").start()
 
@@ -780,6 +817,22 @@ def notify_test(body: dict) -> dict:
     if not notify_mod.send_test(cfg):
         return {"ok": False, "error": "发送失败，请检查 Webhook 与加签密钥（详见服务日志）"}
     return {"ok": True}
+
+
+def health_check() -> dict:
+    """页面「立即自检」：同步跑一轮自检，直接把结果返回页面（不发钉钉）。"""
+    if not HEALTH_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "上一次自检还在进行，请稍后再试"}
+    try:
+        result = run_health_checks()
+    except Exception as exc:
+        return {"ok": False, "error": f"自检失败：{exc}"}
+    finally:
+        HEALTH_LOCK.release()
+    _log_health("手动自检", result)
+    return {"ok": True,
+            "summary": health_mod.summary(result),
+            **result}
 
 
 # --------------------------------------------------------------------------- #
@@ -2211,6 +2264,10 @@ class Handler(BaseHTTPRequestHandler):
             data = notify_test(self.read_json())
             self.send_json(data, 200 if data.get("ok") else 400)
             return
+        if path == "/api/health/check":
+            data = health_check()
+            self.send_json(data, 200 if data.get("ok") else 400)
+            return
         if path == "/api/start":
             if JOB.running:
                 self.send_error_json("已有任务在运行，请先停止")
@@ -2704,6 +2761,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    global TARGET_LIB
     args = _build_arg_parser().parse_args()
 
     # 目标库来源（方案 §10.3 阶段 0 第 4 步）：显式 --library / TARGET_LIBRARY 优先，
@@ -2711,6 +2769,7 @@ def main() -> None:
     if not args.library:
         print("  ! 未指定 --library / TARGET_LIBRARY，回退首个本地库")
     target_lib = ml.set_target_library(args.library)
+    TARGET_LIB = target_lib
 
     # 文件缓存目录必须在任何 TDLib 实例创建之前定下来（files_directory 只在
     # setTdlibParameters 时读取，运行中改不了，需重启服务）。
