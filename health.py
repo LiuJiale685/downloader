@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""启动后健康自检：代理/网络连通、TDLib 连接、目录可写与磁盘空间、采集配置。
+"""启动后健康自检：代理/网络连通、TDLib 连接、目录可写与磁盘空间、采集配置、
+采集目标群可访问与管理员配置。
 
 背景见 docs/开机自启采集零命中排查报告.md：开机自启时服务比用户级代理先起来，
 TDLib 连不上 Telegram 却仍能从本地缓存应答 getChat，日志里的「采集监听已启动」
@@ -29,6 +30,9 @@ LABELS = {OK: "正常", WARN: "注意", FAIL: "异常"}
 
 # 文件缓存所在磁盘剩余空间低于该值时记一条「注意」（不判异常，只是提前预警）
 MIN_FREE_BYTES = 2 * 1024 ** 3
+
+# 采集接入检测（getChat / getChatMember 一组只读请求）整体超时
+WATCH_PROBE_TIMEOUT = 20.0
 
 STATE_LABELS = {
     "connectionStateReady": ("已连接", OK),
@@ -192,6 +196,77 @@ def _check_watch(cfg: dict) -> dict:
     return _check("采集配置", OK, f"群 {title}，窗口 {windows}")
 
 
+async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
+    """只读接入检测：群可访问且是超级群、管理员白名单身份与删除权限。
+
+    与页面「检测接入」同一套判定（watch.inspect_target），这里只抽出自检关心的几项。
+    """
+    checks: list[dict] = []
+    try:
+        chat = await watch_mod.resolve_chat(engine, chat_ref)
+    except Exception as exc:
+        return [_check("采集目标群", FAIL, f"无法访问群组 {chat_ref}：{exc}")]
+
+    cid = int(chat.get("id") or 0)
+    ctype = (chat.get("type") or {}).get("@type") or ""
+    title = chat.get("title") or "(无标题)"
+    if ctype != "chatTypeSupergroup":
+        checks.append(_check("采集目标群", FAIL,
+                             f"{title} 类型是 {ctype or '未知'}，采集只支持超级群"))
+    else:
+        checks.append(_check("采集目标群", OK, f"{title} · {cid} 可访问"))
+
+    if not sender_ids:
+        checks.append(_check("采集管理员", FAIL, "sender_allow 为空：没有可采的管理员"))
+        return checks
+
+    for uid in sender_ids:
+        try:
+            member = await engine.request({
+                "@type": "getChatMember", "chat_id": cid,
+                "member_id": {"@type": "messageSenderUser", "user_id": int(uid)}})
+        except Exception as exc:
+            checks.append(_check(f"采集管理员 {uid}", FAIL,
+                                 f"不在群内或无法查询成员：{exc}"))
+            continue
+        verdict = watch_mod._member_verdict(member)
+        if not verdict["is_admin"]:
+            checks.append(_check(f"采集管理员 {uid}", FAIL,
+                                 f"身份是「{verdict['status']}」，不是管理员；"
+                                 f"只有管理员才有「发完即撤」的删除权限"))
+            continue
+        if verdict["can_delete_messages"]:
+            checks.append(_check(f"采集管理员 {uid}", OK,
+                                 f"身份：{verdict['status']}，可删他人消息"))
+        else:
+            checks.append(_check(f"采集管理员 {uid}", WARN,
+                                 f"身份：{verdict['status']}，但权限里没有"
+                                 f"「删除他人消息」，撤回前转发抢不到窗口"))
+    return checks
+
+
+def _check_watch_access(cfg: dict, engine) -> list[dict]:
+    """采集目标群可访问 + 管理员配置正常（需要联网；未启用时跳过）。"""
+    try:
+        w = watch_mod.normalize_config((cfg or {}).get("watch"))
+    except Exception:
+        return []  # 配置本身非法已由「采集配置」项报出，不再重复
+    if not w.get("enabled") or not w.get("target_chat_id"):
+        return []
+    if engine is None or not getattr(engine, "ready", False):
+        return [_check("采集目标群", WARN, "TDLib 未就绪，跳过群/管理员检测")]
+    chat_ref = int(w["target_chat_id"])
+    sender_ids = [int(x) for x in (w.get("sender_allow") or [])]
+    try:
+        return asyncio.run(asyncio.wait_for(
+            _probe_watch(engine, chat_ref, sender_ids), WATCH_PROBE_TIMEOUT))
+    except asyncio.TimeoutError:
+        return [_check("采集目标群", WARN,
+                       f"检测超时（>{WATCH_PROBE_TIMEOUT:.0f} 秒）")]
+    except Exception as exc:
+        return [_check("采集目标群", WARN, f"检测失败：{exc}")]
+
+
 # --------------------------------------------------------------------------- #
 # 汇总
 # --------------------------------------------------------------------------- #
@@ -210,6 +285,7 @@ def run_startup_checks(*, cfg: dict | None = None, engine=None,
     checks.extend(_check_dirs())
     checks.append(_check_library(target_lib))
     checks.append(_check_watch(cfg))
+    checks.extend(_check_watch_access(cfg, engine))
     statuses = [c["status"] for c in checks]
     status = FAIL if FAIL in statuses else (WARN if WARN in statuses else OK)
     return {"status": status, "checks": checks,
