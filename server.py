@@ -698,7 +698,7 @@ def _startup_backlog(target_lib: dict | None) -> tuple[dict, dict]:
 
 
 TARGET_LIB: dict | None = None  # 启动时确定的下载目标库，页面「立即自检」复用
-HEALTH_RECHECK_DELAY = 5 * 60  # 启动自检异常后多久复检一次（秒）
+HEALTH_RECHECK_DELAY = 5 * 60  # 启动自检异常后每轮复检的间隔（秒）
 
 
 def _log_health(tag: str, health: dict) -> None:
@@ -716,17 +716,26 @@ def run_health_checks(*, cfg: dict | None = None,
         target_lib=target_lib if target_lib is not None else TARGET_LIB)
 
 
-def _schedule_health_recheck() -> None:
-    """启动自检异常时，delay 后再跑一次自检并把结果发钉钉。"""
+def _schedule_health_recheck(round_no: int = 1) -> None:
+    """启动自检异常后每 delay 复检一次，直到通过；每轮结果都发钉钉，通过那轮也发。"""
+    delay_min = HEALTH_RECHECK_DELAY // 60
+
     def worker() -> None:
+        health = None
         try:
             health = run_health_checks()
-            _log_health("自检复检", health)
+            _log_health(f"自检复检第 {round_no} 轮", health)
             cfg = notify_mod.normalize_config(t.load_config().get("notify"))
             notify_mod.send_health_recheck_async(
-                cfg, health, delay_min=HEALTH_RECHECK_DELAY // 60)
-        except Exception as exc:  # 复检失败只记日志，不影响服务
-            print(f"  ! 自检复检失败：{exc}")
+                cfg, health, delay_min=delay_min, round_no=round_no)
+        except Exception as exc:  # 复检异常只记日志，下一轮继续
+            print(f"  ! 自检复检第 {round_no} 轮失败：{exc}")
+        if health is not None and health.get("status") != health_mod.FAIL:
+            print(f"  · 自检复检第 {round_no} 轮已通过，停止复检")
+            return
+        nxt = round_no + 1
+        print(f"  · 自检仍异常，{delay_min} 分钟后进行第 {nxt} 轮复检")
+        _schedule_health_recheck(nxt)
 
     timer = threading.Timer(HEALTH_RECHECK_DELAY, worker)
     timer.daemon = True
@@ -737,7 +746,7 @@ def notify_startup(url: str, target_lib: dict | None) -> None:
     """服务启动就绪后发一条钉钉启动通知（后台线程，失败不影响服务）。
 
     启动健康自检也在后台线程里跑：代理不可用时要重试，不能拖慢开服。
-    自检总体异常时 5 分钟后再自检一次，并把结果同样发钉钉。
+    自检总体异常时每 5 分钟复检一次，直到通过（每轮结果都发钉钉）。
     """
     cfg = notify_mod.normalize_config(t.load_config().get("notify"))
     if not notify_mod.startup_enabled(cfg):

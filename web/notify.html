@@ -154,7 +154,7 @@
       <div class="stats" id="healthRow"><span class="muted">—</span></div>
       <p class="muted" style="font-size:12px;margin:12px 0 0;line-height:1.75">
         检查代理端口、经代理到 Telegram 的连通性、TDLib 连接状态、目录可写与磁盘空间、媒体库、采集配置。<br>
-        启动自检总体异常时，服务会在 5 分钟后自动再自检一次，并把复检结果同样发到钉钉（静默时段内不发）。</p>
+        启动自检总体异常时，服务会每 5 分钟自动复检一次直到恢复正常，每轮结果（含恢复那轮）都会发到钉钉（静默时段内不发）。</p>
     </section>
 
     <!-- 配置摘要 -->
