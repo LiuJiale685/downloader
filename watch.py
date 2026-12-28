@@ -1116,6 +1116,21 @@ async def resolve_user(engine, ref) -> tuple[int, dict]:
     return uid, user
 
 
+def member_query_error(exc: Exception) -> tuple[str, bool]:
+    """把 getChatMember 的失败分成「采集账号无权查成员」与「其他原因」。
+
+    超级群的 channels.getParticipant 要求调用方是群管理员：采集账号不是管理员时，
+    无论被查的 @Banji02 / @Banji8 是不是管理员，都会回 CHAT_ADMIN_REQUIRED。
+    采集主链路（监听 + 转发）并不调用 getChatMember，所以这类错误只作警告、
+    不拦配置保存；要真正核验白名单身份/权限，需把采集账号设为群管理员。
+    """
+    if "CHAT_ADMIN_REQUIRED" in str(exc).upper():
+        return ("采集账号不是该群管理员，Telegram 拒绝查询成员身份/权限"
+                "（与白名单管理员本身是否管理员无关）；"
+                "采集转发不受影响，如需核验身份请给采集账号授予管理员权限"), True
+    return f"不在群内或无法查询成员：{exc}", False
+
+
 def _member_verdict(member: dict | None) -> dict:
     """把 getChatMember 的 status 折算成「是不是管理员 / 能不能删别人消息 / 能不能发言」。"""
     st = (member or {}).get("status") or {}
@@ -1332,7 +1347,7 @@ async def inspect_target(engine, chat_ref, sender_refs=()) -> dict:
         entry = {"input": str(raw_ref), "user_id": None, "name": "", "username": "",
                  "status": "", "status_type": "", "is_admin": False,
                  "can_delete_messages": False, "can_post_messages": None,
-                 "anonymous": False, "error": None}
+                 "anonymous": False, "error": None, "query_limited": False}
         try:
             uid, user = await resolve_user(engine, raw_ref)
         except TdError as exc:
@@ -1348,14 +1363,17 @@ async def inspect_target(engine, chat_ref, sender_refs=()) -> dict:
                 "@type": "getChatMember", "chat_id": cid,
                 "member_id": {"@type": "messageSenderUser", "user_id": uid}})
         except TdError as exc:
-            entry["error"] = f"不在群内或无法查询成员：{exc}"
+            hint, query_limited = member_query_error(exc)
+            entry["error"] = hint
+            entry["query_limited"] = query_limited
         if member is not None:
             entry.update(_member_verdict(member))
         out["senders"].append(entry)
 
         label = entry["name"] or entry["username"] or str(uid)
         if member is None:
-            check(f"管理员 {label}", False, entry["error"] or "无法确认群内身份")
+            check(f"管理员 {label}", False, entry["error"] or "无法确认群内身份",
+                  "warn" if entry["query_limited"] else "error")
             continue
         if entry["is_admin"]:
             check(f"管理员 {label}", True, f"身份：{entry['status']}")

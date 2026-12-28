@@ -702,7 +702,7 @@ class ProbeEngine:
 
     def __init__(self, *, chat=None, supergroup=None, full_info=None,
                  history=None, users=None, members=None,
-                 chat_error=None):
+                 chat_error=None, member_error=None):
         self.chat = chat if chat is not None else {
             "id": CHAT, "title": "班级",
             "type": {"@type": "chatTypeSupergroup", "supergroup_id": 55},
@@ -726,6 +726,7 @@ class ProbeEngine:
                                           "can_post_messages": True}}},
         }
         self.chat_error = chat_error
+        self.member_error = member_error
         self.calls = []
 
     async def request(self, obj, timeout=60.0):
@@ -754,6 +755,8 @@ class ProbeEngine:
                 return self.users[uid]
             raise TdError(400, "User not found")
         if ttype == "getChatMember":
+            if self.member_error:
+                raise self.member_error
             uid = int((obj.get("member_id") or {}).get("user_id") or 0)
             if uid in self.members:
                 return {"member_id": obj.get("member_id"),
@@ -870,6 +873,15 @@ class InspectTargetTest(unittest.TestCase):
         self.assertTrue(d["ok"], d)
         self.assertEqual(d["chat"]["id"], CHAT)
         self.assertEqual(d["senders"][0]["user_id"], ADMIN)
+
+    def test_chat_admin_required_is_warning_not_blocking(self):
+        """采集账号非群管理员时，getChatMember 报 CHAT_ADMIN_REQUIRED：只提示，不拦保存。"""
+        engine = ProbeEngine(member_error=TdError(400, "CHAT_ADMIN_REQUIRED"))
+        d = self.run_probe(engine)
+        self.assertTrue(d["ok"], d)
+        self.assertTrue(d["senders"][0]["query_limited"])
+        self.assertTrue(any("采集账号不是该群管理员" in x for x in d["warnings"]))
+        self.assertFalse(any("不在群内" in x for x in d["warnings"]))
 
     def test_empty_history_warns_not_blocks(self):
         d = self.run_probe(ProbeEngine(history=[]))

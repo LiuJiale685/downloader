@@ -226,8 +226,9 @@ async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
                 "@type": "getChatMember", "chat_id": cid,
                 "member_id": {"@type": "messageSenderUser", "user_id": int(uid)}})
         except Exception as exc:
-            checks.append(_check(f"采集管理员 {uid}", FAIL,
-                                 f"不在群内或无法查询成员：{exc}"))
+            hint, query_limited = watch_mod.member_query_error(exc)
+            checks.append(_check(f"采集管理员 {uid}",
+                                 WARN if query_limited else FAIL, hint))
             continue
         verdict = watch_mod._member_verdict(member)
         if not verdict["is_admin"]:
