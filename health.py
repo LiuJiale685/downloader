@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """启动后健康自检：代理/网络连通、TDLib 连接、目录可写与磁盘空间、采集配置、
-采集目标群可访问与管理员配置。
+采集目标群可访问与白名单成员在群内。
 
 背景见 docs/开机自启采集零命中排查报告.md：开机自启时服务比用户级代理先起来，
 TDLib 连不上 Telegram 却仍能从本地缓存应答 getChat，日志里的「采集监听已启动」
@@ -197,9 +197,10 @@ def _check_watch(cfg: dict) -> dict:
 
 
 async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
-    """只读接入检测：群可访问且是超级群、管理员白名单身份与删除权限。
+    """只读接入检测：群可访问且是超级群、白名单成员是否在群内。
 
-    与页面「检测接入」同一套判定（watch.inspect_target），这里只抽出自检关心的几项。
+    口径与页面「检测接入」一致（复用 watch.check_member_in_chat）：
+    在群内是必须项；是否管理员只是提示，不判异常。
     """
     checks: list[dict] = []
     try:
@@ -217,7 +218,7 @@ async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
         checks.append(_check("采集目标群", OK, f"{title} · {cid} 可访问"))
 
     if not sender_ids:
-        checks.append(_check("采集管理员", FAIL, "sender_allow 为空：没有可采的管理员"))
+        checks.append(_check("采集白名单", FAIL, "sender_allow 为空：没有可采的成员"))
         return checks
 
     for uid in sender_ids:
@@ -227,27 +228,32 @@ async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
                 "member_id": {"@type": "messageSenderUser", "user_id": int(uid)}})
         except Exception as exc:
             hint, query_limited = watch_mod.member_query_error(exc)
-            checks.append(_check(f"采集管理员 {uid}",
+            checks.append(_check(f"采集白名单 {uid}",
                                  WARN if query_limited else FAIL, hint))
             continue
-        verdict = watch_mod._member_verdict(member)
-        if not verdict["is_admin"]:
-            checks.append(_check(f"采集管理员 {uid}", FAIL,
-                                 f"身份是「{verdict['status']}」，不是管理员；"
-                                 f"只有管理员才有「发完即撤」的删除权限"))
-            continue
-        if verdict["can_delete_messages"]:
-            checks.append(_check(f"采集管理员 {uid}", OK,
-                                 f"身份：{verdict['status']}，可删他人消息"))
+        verdict = watch_mod.check_member_in_chat(member)
+        v = verdict["verdict"]
+        if verdict["in_chat"] is False:
+            checks.append(_check(f"采集白名单 {uid}", FAIL,
+                                 f"不在群内：{verdict['detail']}；"
+                                 f"该用户不在目标群内，采集不到其消息"))
+        elif verdict["in_chat"] is None:
+            checks.append(_check(f"采集白名单 {uid}", WARN, verdict["detail"]))
+        elif not v["is_admin"]:
+            checks.append(_check(f"采集白名单 {uid}", WARN,
+                                 f"{verdict['detail']}；{verdict['admin_hint']}"))
+        elif v["can_delete_messages"]:
+            checks.append(_check(f"采集白名单 {uid}", OK,
+                                 f"身份：{v['status']}，可删他人消息"))
         else:
-            checks.append(_check(f"采集管理员 {uid}", WARN,
-                                 f"身份：{verdict['status']}，但权限里没有"
+            checks.append(_check(f"采集白名单 {uid}", WARN,
+                                 f"身份：{v['status']}，但权限里没有"
                                  f"「删除他人消息」，撤回前转发抢不到窗口"))
     return checks
 
 
 def _check_watch_access(cfg: dict, engine) -> list[dict]:
-    """采集目标群可访问 + 管理员配置正常（需要联网；未启用时跳过）。"""
+    """采集目标群可访问 + 白名单成员在群内（需要联网；未启用时跳过）。"""
     try:
         w = watch_mod.normalize_config((cfg or {}).get("watch"))
     except Exception:
@@ -255,7 +261,7 @@ def _check_watch_access(cfg: dict, engine) -> list[dict]:
     if not w.get("enabled") or not w.get("target_chat_id"):
         return []
     if engine is None or not getattr(engine, "ready", False):
-        return [_check("采集目标群", WARN, "TDLib 未就绪，跳过群/管理员检测")]
+        return [_check("采集目标群", WARN, "TDLib 未就绪，跳过群/白名单检测")]
     chat_ref = int(w["target_chat_id"])
     sender_ids = [int(x) for x in (w.get("sender_allow") or [])]
     try:

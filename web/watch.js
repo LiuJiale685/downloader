@@ -5,8 +5,8 @@
  *   GET  /api/watch/status     采集配置 + 当前窗口/今日汇总（命中/重复等） + 最近一条命中
  *   GET  /api/watch/history    每日汇总 + 明细（可按日期过滤） + 窗口对账（含命中/重复）
  *   GET  /api/watch/reconcile  单个对账窗口下钻：命中文件清单 + 是否重复
- *   POST /api/watch/test       只读检测：群信息 + 群内最新一条消息 + 管理员权限
- *   POST /api/watch/config     先检测再保存目标群/管理员，并热重启监听线程
+ *   POST /api/watch/test       只读检测：群信息 + 群内最新一条消息 + 白名单成员是否在群内
+ *   POST /api/watch/config     先检测再保存目标群/白名单，并热重启监听线程
  *   POST /api/watch/restart    仅重启监听线程
  * 台账由随 Web 进程同住的监听线程写入。
  */
@@ -93,7 +93,7 @@ function renderStatus(d){
     ["目标群", cfg.target_chat_id
       ? `${escapeHtml(cfg.target_title || "（无群名）")}<span class="muted mono" style="font-size:11px"> chat_id ${escapeHtml(String(cfg.target_chat_id))}</span>`
       : "—"],
-    ["管理员", allow.length
+    ["白名单", allow.length
       ? allow.map(id => {
           const name = labels[id];
           return name && name !== String(id)
@@ -254,8 +254,8 @@ function closeRecDetail(){
   $("recDetailCard").style.display = "none";
 }
 
-/* ===================== 目标群与管理员 ===================== */
-const HINT_DEFAULT = "检测会读取群信息、拉取群内最新一条消息、并核对管理员权限；保存前一定会先检测。";
+/* ===================== 目标群与白名单 ===================== */
+const HINT_DEFAULT = "检测会读取群信息、拉取群内最新一条消息、并核对成员是否在群内（是否管理员只作提示）；保存前一定会先检测。";
 
 function probePayload(force){
   const refs = formRefs();
@@ -284,7 +284,7 @@ function mapNamesToCodes(text){
     .map(t => map.get(t) || t).join(", ");
 }
 
-/* 把目标群/管理员回填进表单：名称进输入框，编码进下方小字 */
+/* 把目标群/白名单回填进表单：名称进输入框，编码进下方小字 */
 function fillForm(targetId, targetTitle, allow, labels){
   const ids = (allow || []).map(String);
   const names = ids.map(id => (labels && labels[id]) || id);
@@ -360,7 +360,7 @@ function sendersBlock(list){
     : (v === false ? `<span class="pill err">否</span>` : `<span class="muted">—</span>`);
   return `<table class="files" style="table-layout:fixed">
     <thead><tr>
-      <th style="width:190px">管理员</th>
+      <th style="width:190px">白名单成员</th>
       <th style="width:120px">user_id</th>
       <th style="width:110px">群内身份</th>
       <th style="width:110px">删他人消息</th>
@@ -373,7 +373,8 @@ function sendersBlock(list){
           ? `<span class="muted" style="font-size:11px"> ${escapeHtml(s.name)}</span>` : ""}</td>
       <td class="mono">${escapeHtml(s.user_id == null ? "—" : String(s.user_id))}</td>
       <td>${s.status
-        ? `<span class="pill ${s.is_admin ? "ok" : "warn"}">${escapeHtml(s.status)}</span>`
+        ? `<span class="pill ${s.in_chat === false ? "err"
+            : (s.is_admin ? "ok" : "warn")}">${escapeHtml(s.status)}</span>`
         : "—"}</td>
       <td>${cell(s.can_delete_messages)}</td>
       <td>${cell(s.can_post_messages)}</td>
@@ -453,7 +454,7 @@ async function searchChats(){
 async function testAccess(){
   const body = probePayload(false);
   if(!body.target){ toast("请先填写目标群"); return; }
-  setBusy(true, "正在检测：解析群组、拉取最新消息、核对管理员…");
+  setBusy(true, "正在检测：解析群组、拉取最新消息、核对成员是否在群内…");
   try{
     const r = await fetch("/api/watch/test", {method:"POST", body:JSON.stringify(body)});
     const d = await r.json();
@@ -475,7 +476,7 @@ function applySaved(s){
 async function saveConfig(force){
   const body = probePayload(force);
   if(!body.target){ toast("请先填写目标群"); return; }
-  if(!body.senders){ toast("请至少填写一个管理员"); return; }
+  if(!body.senders){ toast("请至少填写一个白名单成员"); return; }
   setBusy(true, force ? "正在强制保存并重启监听…" : "正在检测并保存…");
   try{
     const r = await fetch("/api/watch/config", {method:"POST", body:JSON.stringify(body)});
@@ -550,7 +551,7 @@ function init(){
   $("filterDate").onchange = () => setFilter($("filterDate").value);
   $("btnClearDate").onclick = () => setFilter("");
   $("btnRecDetailClose").onclick = closeRecDetail;
-  // 目标群与管理员：搜索 / 检测 / 保存并应用 / 重启监听
+  // 目标群与白名单：搜索 / 检测 / 保存并应用 / 重启监听
   $("btnWatchSearch").onclick = searchChats;
   $("btnWatchTest").onclick = testAccess;
   $("btnWatchSave").onclick = () => saveConfig(false);

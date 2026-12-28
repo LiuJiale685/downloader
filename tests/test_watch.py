@@ -834,11 +834,37 @@ class InspectTargetTest(unittest.TestCase):
         self.assertFalse(d["ok"])
         self.assertIn("无法访问群组", d["error"])
 
-    def test_non_admin_sender_blocks_save(self):
+    def test_non_admin_sender_is_warning_not_blocking(self):
+        """在群内是必检项，管理员身份只是提示：普通成员 ok=true 且带提示。"""
         engine = ProbeEngine(members={ADMIN: {"status": {"@type": "chatMemberStatusMember"}}})
         d = self.run_probe(engine)
+        self.assertTrue(d["ok"], d)
+        self.assertTrue(d["senders"][0]["in_chat"])
+        self.assertFalse(d["senders"][0]["is_admin"])
+        self.assertTrue(any("不是管理员" in x for x in d["warnings"]))
+
+    def test_restricted_in_chat_is_warning_not_blocking(self):
+        engine = ProbeEngine(members={ADMIN: {"status": {
+            "@type": "chatMemberStatusRestricted", "is_member": True,
+            "permissions": {"can_send_media_messages": True}}}})
+        d = self.run_probe(engine)
+        self.assertTrue(d["ok"], d)
+        self.assertTrue(d["senders"][0]["in_chat"])
+        self.assertTrue(any("不是管理员" in x for x in d["warnings"]))
+
+    def test_restricted_not_member_blocks_save(self):
+        engine = ProbeEngine(members={ADMIN: {"status": {
+            "@type": "chatMemberStatusRestricted", "is_member": False,
+            "permissions": {}}}})
+        d = self.run_probe(engine)
         self.assertFalse(d["ok"])
-        self.assertIn("不是管理员", d["error"])
+        self.assertIn("不在群内", d["error"])
+
+    def test_banned_blocks_save(self):
+        engine = ProbeEngine(members={ADMIN: {"status": {"@type": "chatMemberStatusBanned"}}})
+        d = self.run_probe(engine)
+        self.assertFalse(d["ok"])
+        self.assertIn("不在群内", d["error"])
 
     def test_sender_not_in_chat_blocks_save(self):
         engine = ProbeEngine(members={})
@@ -887,6 +913,60 @@ class InspectTargetTest(unittest.TestCase):
         d = self.run_probe(ProbeEngine(history=[]))
         self.assertTrue(d["ok"], d)
         self.assertTrue(any("没有可读消息" in x for x in d["warnings"]))
+
+    def test_user_not_participant_error_blocks_save(self):
+        engine = ProbeEngine(member_error=TdError(400, "USER_NOT_PARTICIPANT"))
+        d = self.run_probe(engine)
+        self.assertFalse(d["ok"])
+        self.assertIn("不在群内", d["error"])
+
+    def test_member_verdict_in_chat_matrix(self):
+        cases = {
+            "chatMemberStatusCreator": True,
+            "chatMemberStatusAdministrator": True,
+            "chatMemberStatusMember": True,
+            "chatMemberStatusLeft": False,
+            "chatMemberStatusBanned": False,
+        }
+        for stype, expected in cases.items():
+            with self.subTest(stype=stype):
+                v = w.check_member_in_chat({"status": {"@type": stype}})
+                self.assertEqual(v["in_chat"], expected)
+                self.assertEqual(v["fatal"], expected is False)
+        v = w.check_member_in_chat({"status": {
+            "@type": "chatMemberStatusRestricted", "is_member": True}})
+        self.assertTrue(v["in_chat"])
+        v = w.check_member_in_chat({"status": {
+            "@type": "chatMemberStatusRestricted", "is_member": False}})
+        self.assertFalse(v["in_chat"])
+
+
+class HealthProbeTest(unittest.TestCase):
+    """通知服务自检的采集检查与页面检测同口径：非管理员/无法查询不判 fail。"""
+
+    def probe(self, engine):
+        import health
+        return asyncio.run(health._probe_watch(engine, CHAT, [ADMIN]))
+
+    def test_admin_ok(self):
+        checks = self.probe(ProbeEngine())
+        self.assertTrue(all(c["status"] != "fail" for c in checks), checks)
+
+    def test_non_admin_is_warn(self):
+        engine = ProbeEngine(members={ADMIN: {"status": {"@type": "chatMemberStatusMember"}}})
+        checks = self.probe(engine)
+        self.assertTrue(all(c["status"] != "fail" for c in checks), checks)
+        self.assertTrue(any(c["status"] == "warn" for c in checks), checks)
+
+    def test_chat_admin_required_is_warn(self):
+        engine = ProbeEngine(member_error=TdError(400, "CHAT_ADMIN_REQUIRED"))
+        checks = self.probe(engine)
+        self.assertTrue(all(c["status"] != "fail" for c in checks), checks)
+
+    def test_user_not_in_chat_is_fail(self):
+        checks = self.probe(ProbeEngine(members={}))
+        self.assertTrue(any(c["status"] == "fail" for c in checks), checks)
+        self.assertTrue(any("不在群内" in c["detail"] for c in checks), checks)
 
 
 if __name__ == "__main__":

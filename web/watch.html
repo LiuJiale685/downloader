@@ -42,10 +42,10 @@
         dry-run 模式只判定不转发；被发送者/类型/文件闸门挡下的消息直接忽略，不入库也不展示。</p>
     </section>
 
-    <!-- 目标群与管理员 -->
+    <!-- 目标群与白名单 -->
     <section class="card">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
-        <b style="font-size:13px">目标群与管理员</b>
+        <b style="font-size:13px">目标群与白名单</b>
         <span class="pill" id="cfgListen">—</span>
         <span class="muted" style="font-size:12px;margin-left:auto" id="cfgTargetName"></span>
       </div>
@@ -57,7 +57,7 @@
           <div class="muted mono" id="watchTargetCode" style="font-size:11px;margin-top:4px;word-break:break-all"></div>
         </div>
         <div class="field" style="flex:1 1 340px">
-          <label for="watchSenders">管理员（姓名 / user_id / @用户名，逗号分隔）</label>
+          <label for="watchSenders">白名单成员（姓名 / user_id / @用户名，逗号分隔）</label>
           <input id="watchSenders" autocomplete="off" spellcheck="false"
                  placeholder="如 @zhanglaoshi、5755908675（姓名只作展示，新增请填 ID 或 @用户名）">
           <div class="muted mono" id="watchSendersCode" style="font-size:11px;margin-top:4px;word-break:break-all"></div>
@@ -75,7 +75,7 @@
         <button class="primary" id="btnWatchSave">保存并应用</button>
         <button class="ghost" id="btnWatchRestart">重启监听</button>
         <span class="muted" style="font-size:12px" id="watchHint">
-          检测会读取群信息、拉取群内最新一条消息、并核对管理员权限；保存前一定会先检测。</span>
+          检测会读取群信息、拉取群内最新一条消息、并核对成员是否在群内（是否管理员只作提示）；保存前一定会先检测。</span>
       </div>
       <div id="watchChatList" style="margin-top:10px"></div>
       <div id="watchResult" style="margin-top:14px"></div>

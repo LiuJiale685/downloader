@@ -388,7 +388,7 @@ HEALTH_LOCK = threading.Lock()  # 手动自检串行化：避免并发点击重�
 
 
 def watch_probe(body: dict) -> dict:
-    """只读检测：解析群 + 管理员 → getChat → 拉群内最新一条消息 → 核对管理员权限。
+    """只读检测：解析群 + 白名单成员 → getChat → 拉群内最新一条消息 → 核对成员是否在群内。
 
     不写 config.json、不动台账，页面「检测接入」按钮直接调它。
     """
@@ -433,7 +433,7 @@ def watch_chats(query: str = "", limit: int = 20) -> dict:
 
 
 def watch_save(body: dict) -> tuple[dict, int]:
-    """保存目标群/管理员：先检测，通过才落盘，然后热重启监听线程。
+    """保存目标群/白名单：先检测，通过才落盘，然后热重启监听线程。
 
     检测不通过时返回 400 并带回完整检测结果，页面可以展示问题并让用户
     「强制保存」（force=true）——配置是用户的，但不能在不知情的情况下写坏。
@@ -463,7 +463,7 @@ def watch_save(body: dict) -> tuple[dict, int]:
                             or s.get("name") or s.get("username") or str(uid))
     if not allow:
         return {"ok": False,
-                "error": "没有解析出任何管理员（user_id 或 @用户名），配置未保存",
+                "error": "没有解析出任何白名单成员（user_id 或 @用户名），配置未保存",
                 "result": probe}, 400
 
     cfg = t.load_config()
@@ -478,7 +478,7 @@ def watch_save(body: dict) -> tuple[dict, int]:
     if "enabled" in body:
         section["enabled"] = bool(body["enabled"])
     if not section.get("sender_allow"):
-        return {"ok": False, "error": "管理员白名单不能为空，配置未保存",
+        return {"ok": False, "error": "白名单不能为空，配置未保存",
                 "result": probe}, 400
     try:
         section = watch_mod.normalize_config(section)
