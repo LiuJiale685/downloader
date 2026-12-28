@@ -1408,15 +1408,16 @@ class InstanceLockTest(unittest.TestCase):
 class WatchSaveTest(unittest.TestCase):
     """采集配置保存：必须先检测通过才落盘，force 可以强行保存，落盘后热重启监听。"""
 
-    def _probe(self, ok=True, title="班级", chat_id=-1001234567890):
+    def _probe(self, ok=True, title="班级", chat_id=-1001234567890,
+               sender_input="5755908675"):
         return {
             "ok": ok, "error": None if ok else "管理员 Banji：不是管理员",
-            "input": {"target": str(chat_id), "senders": ["5755908675"]},
+            "input": {"target": str(chat_id), "senders": [sender_input]},
             "chat": {"id": chat_id, "title": title, "type": "chatTypeSupergroup",
                      "is_supergroup": True, "member_count": 42,
                      "username": "banji_group", "protected": False},
             "latest": None,
-            "senders": [{"input": "5755908675", "user_id": 5755908675,
+            "senders": [{"input": sender_input, "user_id": 5755908675,
                          "name": "Banji", "username": "Banji8", "status": "管理员",
                          "is_admin": True, "can_delete_messages": True,
                          "can_post_messages": True, "error": None}],
@@ -1447,9 +1448,15 @@ class WatchSaveTest(unittest.TestCase):
         self.assertEqual(section["target_chat_id"], -1001234567890)
         self.assertEqual(section["target_title"], "班级")
         self.assertEqual(section["sender_allow"], [5755908675])
-        self.assertEqual(section["sender_labels"], {"5755908675": "Banji"})
+        self.assertEqual(section["sender_labels"], {"5755908675": "5755908675"})
         self.assertTrue(section["enabled"])   # 未传 enabled 时保留原值
         self.assertTrue(data["listener"]["running"])
+
+    def test_sender_label_keeps_typed_username(self):
+        data, status, saved = self._call({"target": "班级群", "senders": "@abc"},
+                                         self._probe(sender_input="@abc"))
+        self.assertEqual(status, 200, data)
+        self.assertEqual(saved["watch"]["sender_labels"], {"5755908675": "@abc"})
 
     def test_failed_probe_blocks_save(self):
         data, status, saved = self._call({"target": "-1001234567890",

@@ -458,7 +458,9 @@ def watch_save(body: dict) -> tuple[dict, int]:
         if not uid:
             continue
         allow.append(int(uid))
-        labels[str(uid)] = s.get("name") or s.get("username") or str(uid)
+        # 展示名用录入时填的内容（如 @abc），而不是账号昵称，方便与手填值核对
+        labels[str(uid)] = (str(s.get("input") or "").strip()
+                            or s.get("name") or s.get("username") or str(uid))
     if not allow:
         return {"ok": False,
                 "error": "没有解析出任何管理员（user_id 或 @用户名），配置未保存",

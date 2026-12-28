@@ -368,7 +368,9 @@ function sendersBlock(list){
       <th>说明</th>
     </tr></thead>
     <tbody>${list.map(s => `<tr>
-      <td>${escapeHtml(s.name || s.username || s.input || "—")}</td>
+      <td>${escapeHtml(s.input || s.name || s.username || "—")}${
+        s.name && s.name !== s.input
+          ? `<span class="muted" style="font-size:11px"> ${escapeHtml(s.name)}</span>` : ""}</td>
       <td class="mono">${escapeHtml(s.user_id == null ? "—" : String(s.user_id))}</td>
       <td>${s.status
         ? `<span class="pill ${s.is_admin ? "ok" : "warn"}">${escapeHtml(s.status)}</span>`
