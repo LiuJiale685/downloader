@@ -11,7 +11,11 @@
  * 台账由随 Web 进程同住的监听线程写入。
  */
 
-const wv = { filterDate:"", timer:null, filled:false, busy:false, recKey:"" };
+const wv = {
+  filterDate:"", timer:null, filled:false, busy:false, recKey:"",
+  // 表单里展示的是“录入时的名称”，真实编码留在这几个字段里，保存时回填
+  targetCode:"", targetShown:"", senderCodes:[], senderShown:[],
+};
 
 const W_STATUS_LABEL = {
   pending:"待转发", forwarded:"已转发", dry_run:"已命中（dry-run）",
@@ -58,13 +62,13 @@ function renderStatus(d){
     lsnEl.title = lsn.error || "";
   }
   $("cfgTargetName").textContent = cfg.target_title
-    ? `当前：${cfg.target_title} · ${cfg.target_chat_id}`
-    : (cfg.target_chat_id ? `当前：${cfg.target_chat_id}` : "尚未配置目标群");
+    ? `当前：${cfg.target_title}（chat_id ${cfg.target_chat_id}）`
+    : (cfg.target_chat_id ? `当前：chat_id ${cfg.target_chat_id}` : "尚未配置目标群");
 
   // 表单只在首次加载（或刚保存完）时回填，避免轮询把正在编辑的内容覆盖掉
   if(!wv.filled){
-    $("watchTarget").value = cfg.target_chat_id ? String(cfg.target_chat_id) : "";
-    $("watchSenders").value = (cfg.sender_allow || []).join(", ");
+    fillForm(cfg.target_chat_id, cfg.target_title,
+             cfg.sender_allow, cfg.sender_labels);
     $("watchDryRun").checked = !!cfg.dry_run;
     wv.filled = true;
   }
@@ -87,10 +91,15 @@ function renderStatus(d){
   const allow = cfg.sender_allow || [];
   const cfgBits = [
     ["目标群", cfg.target_chat_id
-      ? escapeHtml((cfg.target_title ? cfg.target_title + " · " : "") + cfg.target_chat_id)
+      ? `${escapeHtml(cfg.target_title || "（无群名）")}<span class="muted mono" style="font-size:11px"> chat_id ${escapeHtml(String(cfg.target_chat_id))}</span>`
       : "—"],
     ["管理员", allow.length
-      ? escapeHtml(allow.map(id => labels[id] ? `${labels[id]}(${id})` : String(id)).join("、"))
+      ? allow.map(id => {
+          const name = labels[id];
+          return name && name !== String(id)
+            ? `${escapeHtml(name)}<span class="muted mono" style="font-size:11px"> ${escapeHtml(String(id))}</span>`
+            : `<span class="mono">${escapeHtml(String(id))}</span>`;
+        }).join("、")
       : "—"],
     ["相册策略", escapeHtml(cfg.album_strategy || "—")],
     ["发送窗口", escapeHtml((cfg.windows || []).join(" / ") || "—")],
@@ -249,12 +258,47 @@ function closeRecDetail(){
 const HINT_DEFAULT = "检测会读取群信息、拉取群内最新一条消息、并核对管理员权限；保存前一定会先检测。";
 
 function probePayload(force){
+  const refs = formRefs();
   return {
-    target: $("watchTarget").value.trim(),
-    senders: $("watchSenders").value.trim(),
+    target: refs.target,
+    senders: refs.senders,
     dry_run: $("watchDryRun").checked,
     force: !!force,
   };
+}
+
+/* 表单里显示名称、真实编码藏在 wv 里：没改动的内容按名称还原成编码提交，
+   新增/改动的内容按手填的 user_id / @用户名 原样提交。 */
+function formRefs(){
+  const tv = $("watchTarget").value.trim();
+  const target = (wv.targetCode && tv === wv.targetShown) ? wv.targetCode : tv;
+  const sv = $("watchSenders").value.trim();
+  const senders = wv.senderCodes.length ? mapNamesToCodes(sv) : sv;
+  return {target, senders};
+}
+
+function mapNamesToCodes(text){
+  const map = new Map();
+  wv.senderShown.forEach((name, i) => { if(!map.has(name)) map.set(name, wv.senderCodes[i]); });
+  return text.split(/[,，;；]+/).map(s => s.trim()).filter(Boolean)
+    .map(t => map.get(t) || t).join(", ");
+}
+
+/* 把目标群/管理员回填进表单：名称进输入框，编码进下方小字 */
+function fillForm(targetId, targetTitle, allow, labels){
+  const ids = (allow || []).map(String);
+  const names = ids.map(id => (labels && labels[id]) || id);
+  wv.targetCode = targetId ? String(targetId) : "";
+  wv.targetShown = wv.targetCode
+    ? ((targetTitle || "").trim() || wv.targetCode) : "";
+  wv.senderCodes = ids;
+  wv.senderShown = names;
+  $("watchTarget").value = wv.targetShown;
+  $("watchSenders").value = names.join(", ");
+  $("watchTargetCode").textContent = wv.targetCode ? `chat_id：${wv.targetCode}` : "";
+  $("watchSendersCode").textContent = ids.length
+    ? `user_id：${ids.map((id, i) => (names[i] === id ? id : `${names[i]} ${id}`)).join("、")}`
+    : "";
 }
 
 function setBusy(busy, text){
@@ -373,14 +417,18 @@ function renderChatList(d){
     return;
   }
   box.innerHTML = `<div class="muted" style="font-size:11.5px;margin-bottom:6px">点一行填入目标群</div>
-    <div class="chips">${list.map(c => `<button class="chip" data-cid="${escapeHtml(String(c.id))}">
+    <div class="chips">${list.map(c => `<button class="chip" data-cid="${escapeHtml(String(c.id))}" data-title="${escapeHtml(c.title || "")}">
       ${escapeHtml(c.title || "(无标题)")}<span class="n">${escapeHtml(String(c.id))}</span></button>`
     ).join("")}</div>`;
   box.querySelectorAll("[data-cid]").forEach(btn => {
     btn.onclick = () => {
-      $("watchTarget").value = btn.dataset.cid;
+      const title = (btn.dataset.title || "").trim();
+      wv.targetCode = btn.dataset.cid;
+      wv.targetShown = title || btn.dataset.cid;
+      $("watchTarget").value = wv.targetShown;
+      $("watchTargetCode").textContent = `chat_id：${btn.dataset.cid}`;
       wv.filled = true;
-      toast("已填入群 ID，点「检测接入」验证", 2500);
+      toast("已填入群组，点「检测接入」验证", 2500);
     };
   });
 }
@@ -417,8 +465,7 @@ async function testAccess(){
 }
 
 function applySaved(s){
-  $("watchTarget").value = s.target_chat_id ? String(s.target_chat_id) : "";
-  $("watchSenders").value = (s.sender_allow || []).join(", ");
+  fillForm(s.target_chat_id, s.target_title, s.sender_allow, s.sender_labels);
   $("watchDryRun").checked = !!s.dry_run;
   wv.filled = true;
 }

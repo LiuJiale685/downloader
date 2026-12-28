@@ -51,14 +51,16 @@
       </div>
       <div class="row">
         <div class="field" style="flex:1 1 340px">
-          <label for="watchTarget">群组（chat_id / @用户名 / t.me 链接）</label>
+          <label for="watchTarget">群组（群名点选 / @用户名 / t.me 链接）</label>
           <input id="watchTarget" autocomplete="off" spellcheck="false"
-                 placeholder="如 -1003858027234、@my_group、https://t.me/my_group">
+                 placeholder="点「搜索群组」选一个，或填 @my_group、t.me 链接">
+          <div class="muted mono" id="watchTargetCode" style="font-size:11px;margin-top:4px;word-break:break-all"></div>
         </div>
         <div class="field" style="flex:1 1 340px">
-          <label for="watchSenders">管理员（user_id 或 @用户名，逗号分隔）</label>
+          <label for="watchSenders">管理员（姓名 / user_id / @用户名，逗号分隔）</label>
           <input id="watchSenders" autocomplete="off" spellcheck="false"
-                 placeholder="如 5755908675">
+                 placeholder="如 @zhanglaoshi、5755908675（姓名只作展示，新增请填 ID 或 @用户名）">
+          <div class="muted mono" id="watchSendersCode" style="font-size:11px;margin-top:4px;word-break:break-all"></div>
         </div>
         <div class="field">
           <label>采集模式</label>
