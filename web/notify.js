@@ -115,6 +115,14 @@ function showResult(ok, text){
     : `<div class="pill err">${escapeHtml(text)}</div>`;
 }
 
+function healthItem(c){
+  const name = c.name || "";
+  const detail = c.detail || "";
+  if(!detail) return name;
+  if(name.startsWith("采集账号")) return name + detail;
+  return `${name} —— ${detail}`;
+}
+
 function renderHealth(d){
   const checks = d.checks || [];
   const bits = [];
@@ -130,7 +138,7 @@ function renderHealth(d){
   });
   $("healthRow").innerHTML = bits.join(" ");
   const details = checks.filter(c => c.status !== "ok")
-    .map(c => `${c.name} —— ${c.detail}`);
+    .map(c => healthItem(c));
   if(details.length){
     const box = document.createElement("div");
     box.className = "muted";

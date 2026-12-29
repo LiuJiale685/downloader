@@ -1136,9 +1136,7 @@ def member_query_error(exc: Exception) -> tuple[str, bool]:
     不拦配置保存；要真正核验白名单身份/权限，需把采集账号设为群管理员。
     """
     if "CHAT_ADMIN_REQUIRED" in str(exc).upper():
-        return ("采集账号不是该群管理员，Telegram 拒绝查询成员身份/权限"
-                "（与白名单成员本身是否管理员无关）；"
-                "采集转发不受影响，如需核验身份请给采集账号授予管理员权限"), True
+        return "采集账号不是群管理员，无法查询成员身份", True
     if _not_in_chat_error(exc):
         return f"不在群内：{exc}", False
     return f"查询成员身份失败：{exc}", False
@@ -1201,8 +1199,7 @@ def check_member_in_chat(member: dict | None) -> dict:
     detail = f"身份：{verdict['status']}"
     hint = None
     if verdict["in_chat"] is True and not verdict["is_admin"]:
-        hint = ("在群内但不是管理员：只有管理员才有「发完即撤」的删除权限，"
-                "采集转发不受影响")
+        hint = "不是管理员（采集转发不受影响；只有管理员能删他人消息）"
     elif verdict["in_chat"] is None:
         hint = f"无法判定是否在群内（身份：{verdict['status']}）"
     return {

@@ -463,6 +463,17 @@ def startup_enabled(cfg: dict) -> bool:
 HEALTH_LABELS = {"ok": "正常", "warn": "注意", "fail": "异常"}
 
 
+def _health_item(c: dict) -> str:
+    """单条自检的文案；采集账号类直接连写（采集账号 @abc不是群管理员）。"""
+    name = str(c.get("name") or "")
+    detail = str(c.get("detail") or "")
+    if not detail:
+        return name
+    if name.startswith("采集账号"):
+        return f"{name}{detail}"
+    return f"{name} —— {detail}"
+
+
 def _health_lines(health: dict) -> list[str]:
     """把健康自检结果折成通知里的几行；异常项排在前面，通过的只列名字。"""
     checks = list(health.get("checks") or [])
@@ -480,7 +491,7 @@ def _health_lines(health: dict) -> list[str]:
         if c.get("status") == "ok":
             continue
         lines.append(f"- {HEALTH_LABELS.get(c.get('status'), '?')}："
-                     f"{c.get('name')} —— {c.get('detail')}")
+                     f"{_health_item(c)}")
     good = [str(c.get("name")) for c in checks if c.get("status") == "ok"]
     if good:
         lines.append("- 通过 " + "、".join(good))

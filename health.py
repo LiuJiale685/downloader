@@ -196,12 +196,13 @@ def _check_watch(cfg: dict) -> dict:
     return _check("采集配置", OK, f"群 {title}，窗口 {windows}")
 
 
-async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
+async def _probe_watch(engine, chat_ref, sender_ids, labels=None) -> list[dict]:
     """只读接入检测：群可访问且是超级群、白名单成员是否在群内。
 
     口径与页面「检测接入」一致（复用 watch.check_member_in_chat）：
     在群内是必须项；是否管理员只是提示，不判异常。
     """
+    labels = labels or {}
     checks: list[dict] = []
     try:
         chat = await watch_mod.resolve_chat(engine, chat_ref)
@@ -215,40 +216,42 @@ async def _probe_watch(engine, chat_ref, sender_ids) -> list[dict]:
         checks.append(_check("采集目标群", FAIL,
                              f"{title} 类型是 {ctype or '未知'}，采集只支持超级群"))
     else:
-        checks.append(_check("采集目标群", OK, f"{title} · {cid} 可访问"))
+        checks.append(_check("采集目标群", OK, f"{title} 可访问"))
 
     if not sender_ids:
-        checks.append(_check("采集白名单", FAIL, "sender_allow 为空：没有可采的成员"))
+        checks.append(_check("采集白名单", FAIL, "没有配置可采的成员"))
         return checks
 
     for uid in sender_ids:
+        label = labels.get(str(uid))
+        if not label:
+            try:
+                _, user = await watch_mod.resolve_user(engine, int(uid))
+                label = watch_mod.user_display_name(user) or f"用户{uid}"
+            except Exception:
+                label = f"用户{uid}"
+        name = f"采集账号 {label}"
         try:
             member = await engine.request({
                 "@type": "getChatMember", "chat_id": cid,
                 "member_id": {"@type": "messageSenderUser", "user_id": int(uid)}})
         except Exception as exc:
             hint, query_limited = watch_mod.member_query_error(exc)
-            checks.append(_check(f"采集白名单 {uid}",
-                                 WARN if query_limited else FAIL, hint))
+            checks.append(_check(name, WARN if query_limited else FAIL,
+                                 "不是群管理员" if query_limited else hint))
             continue
         verdict = watch_mod.check_member_in_chat(member)
         v = verdict["verdict"]
         if verdict["in_chat"] is False:
-            checks.append(_check(f"采集白名单 {uid}", FAIL,
-                                 f"不在群内：{verdict['detail']}；"
-                                 f"该用户不在目标群内，采集不到其消息"))
+            checks.append(_check(name, FAIL, "不在群内"))
         elif verdict["in_chat"] is None:
-            checks.append(_check(f"采集白名单 {uid}", WARN, verdict["detail"]))
+            checks.append(_check(name, WARN, "无法判定是否在群内"))
         elif not v["is_admin"]:
-            checks.append(_check(f"采集白名单 {uid}", WARN,
-                                 f"{verdict['detail']}；{verdict['admin_hint']}"))
+            checks.append(_check(name, WARN, "不是管理员"))
         elif v["can_delete_messages"]:
-            checks.append(_check(f"采集白名单 {uid}", OK,
-                                 f"身份：{v['status']}，可删他人消息"))
+            checks.append(_check(name, OK, "管理员，可删他人消息"))
         else:
-            checks.append(_check(f"采集白名单 {uid}", WARN,
-                                 f"身份：{v['status']}，但权限里没有"
-                                 f"「删除他人消息」，撤回前转发抢不到窗口"))
+            checks.append(_check(name, WARN, "管理员，但不能删他人消息"))
     return checks
 
 
@@ -264,9 +267,11 @@ def _check_watch_access(cfg: dict, engine) -> list[dict]:
         return [_check("采集目标群", WARN, "TDLib 未就绪，跳过群/白名单检测")]
     chat_ref = int(w["target_chat_id"])
     sender_ids = [int(x) for x in (w.get("sender_allow") or [])]
+    labels = w.get("sender_labels") or {}
     try:
         return asyncio.run(asyncio.wait_for(
-            _probe_watch(engine, chat_ref, sender_ids), WATCH_PROBE_TIMEOUT))
+            _probe_watch(engine, chat_ref, sender_ids, labels),
+            WATCH_PROBE_TIMEOUT))
     except asyncio.TimeoutError:
         return [_check("采集目标群", WARN,
                        f"检测超时（>{WATCH_PROBE_TIMEOUT:.0f} 秒）")]

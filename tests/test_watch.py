@@ -906,7 +906,7 @@ class InspectTargetTest(unittest.TestCase):
         d = self.run_probe(engine)
         self.assertTrue(d["ok"], d)
         self.assertTrue(d["senders"][0]["query_limited"])
-        self.assertTrue(any("采集账号不是该群管理员" in x for x in d["warnings"]))
+        self.assertTrue(any("采集账号不是群管理员" in x for x in d["warnings"]))
         self.assertFalse(any("不在群内" in x for x in d["warnings"]))
 
     def test_empty_history_warns_not_blocks(self):
