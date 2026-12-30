@@ -816,8 +816,7 @@ class InspectTargetTest(unittest.TestCase):
         self.assertEqual(d["latest"]["id"], 1001)
         self.assertEqual(d["latest"]["kind"], "video")
         self.assertEqual(d["latest"]["sender_id"], ADMIN)
-        self.assertEqual(d["senders"][0]["status"], "管理员")
-        self.assertTrue(d["senders"][0]["can_delete_messages"])
+        self.assertTrue(d["senders"][0]["in_chat"])
         self.assertEqual(d["warnings"], [])
 
     def test_basic_group_rejected(self):
@@ -834,23 +833,22 @@ class InspectTargetTest(unittest.TestCase):
         self.assertFalse(d["ok"])
         self.assertIn("无法访问群组", d["error"])
 
-    def test_non_admin_sender_is_warning_not_blocking(self):
-        """在群内是必检项，管理员身份只是提示：普通成员 ok=true 且带提示。"""
+    def test_non_admin_sender_passes_without_warning(self):
+        """只检查在群内：普通成员 ok=true，不检查管理员身份。"""
         engine = ProbeEngine(members={ADMIN: {"status": {"@type": "chatMemberStatusMember"}}})
         d = self.run_probe(engine)
         self.assertTrue(d["ok"], d)
         self.assertTrue(d["senders"][0]["in_chat"])
-        self.assertFalse(d["senders"][0]["is_admin"])
-        self.assertTrue(any("不是管理员" in x for x in d["warnings"]))
+        self.assertEqual(d["warnings"], [])
 
-    def test_restricted_in_chat_is_warning_not_blocking(self):
+    def test_restricted_in_chat_passes_without_warning(self):
         engine = ProbeEngine(members={ADMIN: {"status": {
             "@type": "chatMemberStatusRestricted", "is_member": True,
             "permissions": {"can_send_media_messages": True}}}})
         d = self.run_probe(engine)
         self.assertTrue(d["ok"], d)
         self.assertTrue(d["senders"][0]["in_chat"])
-        self.assertTrue(any("不是管理员" in x for x in d["warnings"]))
+        self.assertEqual(d["warnings"], [])
 
     def test_restricted_not_member_blocks_save(self):
         engine = ProbeEngine(members={ADMIN: {"status": {
@@ -872,13 +870,14 @@ class InspectTargetTest(unittest.TestCase):
         self.assertFalse(d["ok"])
         self.assertIn("不在群内", d["error"])
 
-    def test_admin_without_delete_right_is_warning_only(self):
+    def test_admin_rights_not_checked(self):
+        """不检查管理员权限：管理员没有删消息权限也只是在群内，通过且无提示。"""
         engine = ProbeEngine(members={ADMIN: {"status": {
             "@type": "chatMemberStatusAdministrator",
             "rights": {"can_delete_messages": False, "can_post_messages": True}}}})
         d = self.run_probe(engine)
-        self.assertTrue(d["ok"], d)          # 只提示，不拦保存
-        self.assertTrue(any("删除他人消息" in x for x in d["warnings"]))
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["warnings"], [])
 
     def test_protected_content_is_warning(self):
         chat = {"id": CHAT, "title": "班级",
@@ -942,7 +941,7 @@ class InspectTargetTest(unittest.TestCase):
 
 
 class HealthProbeTest(unittest.TestCase):
-    """通知服务自检的采集检查与页面检测同口径：非管理员/无法查询不判 fail。"""
+    """通知服务自检的采集检查与页面检测同口径：只查在群内，不查管理员身份。"""
 
     def probe(self, engine):
         import health
@@ -952,11 +951,11 @@ class HealthProbeTest(unittest.TestCase):
         checks = self.probe(ProbeEngine())
         self.assertTrue(all(c["status"] != "fail" for c in checks), checks)
 
-    def test_non_admin_is_warn(self):
+    def test_non_admin_member_is_ok(self):
+        """普通成员只在群内即通过，不再因为不是管理员而判 warn。"""
         engine = ProbeEngine(members={ADMIN: {"status": {"@type": "chatMemberStatusMember"}}})
         checks = self.probe(engine)
-        self.assertTrue(all(c["status"] != "fail" for c in checks), checks)
-        self.assertTrue(any(c["status"] == "warn" for c in checks), checks)
+        self.assertTrue(all(c["status"] == "ok" for c in checks), checks)
 
     def test_chat_admin_required_is_warn(self):
         engine = ProbeEngine(member_error=TdError(400, "CHAT_ADMIN_REQUIRED"))

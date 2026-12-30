@@ -356,15 +356,11 @@ function latestBlock(m){
 
 function sendersBlock(list){
   if(!list || !list.length) return "";
-  const cell = v => v === true ? `<span class="pill ok">可</span>`
-    : (v === false ? `<span class="pill err">否</span>` : `<span class="muted">—</span>`);
   return `<table class="files" style="table-layout:fixed">
     <thead><tr>
       <th style="width:190px">白名单成员</th>
       <th style="width:120px">user_id</th>
-      <th style="width:110px">群内身份</th>
-      <th style="width:110px">删他人消息</th>
-      <th style="width:90px">发言</th>
+      <th style="width:110px">是否在群</th>
       <th>说明</th>
     </tr></thead>
     <tbody>${list.map(s => `<tr>
@@ -372,12 +368,11 @@ function sendersBlock(list){
         s.name && s.name !== s.input
           ? `<span class="muted" style="font-size:11px"> ${escapeHtml(s.name)}</span>` : ""}</td>
       <td class="mono">${escapeHtml(s.user_id == null ? "—" : String(s.user_id))}</td>
-      <td>${s.status
-        ? `<span class="pill ${s.in_chat === false ? "err"
-            : (s.is_admin ? "ok" : "warn")}">${escapeHtml(s.status)}</span>`
-        : "—"}</td>
-      <td>${cell(s.can_delete_messages)}</td>
-      <td>${cell(s.can_post_messages)}</td>
+      <td>${s.in_chat === true
+        ? `<span class="pill ok">在群内</span>`
+        : (s.in_chat === false
+            ? `<span class="pill err">不在群内</span>`
+            : `<span class="muted">—</span>`)}</td>
       <td class="muted" style="font-size:12px">${escapeHtml(s.error || "")}</td>
     </tr>`).join("")}</tbody>
   </table>`;

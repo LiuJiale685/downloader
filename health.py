@@ -230,28 +230,22 @@ async def _probe_watch(engine, chat_ref, sender_ids, labels=None) -> list[dict]:
                 label = watch_mod.user_display_name(user) or f"用户{uid}"
             except Exception:
                 label = f"用户{uid}"
-        name = f"采集账号 {label}"
+        name = f"成员 {label}"
         try:
             member = await engine.request({
                 "@type": "getChatMember", "chat_id": cid,
                 "member_id": {"@type": "messageSenderUser", "user_id": int(uid)}})
         except Exception as exc:
             hint, query_limited = watch_mod.member_query_error(exc)
-            checks.append(_check(name, WARN if query_limited else FAIL,
-                                 "不是群管理员" if query_limited else hint))
+            checks.append(_check(name, WARN if query_limited else FAIL, hint))
             continue
         verdict = watch_mod.check_member_in_chat(member)
-        v = verdict["verdict"]
-        if verdict["in_chat"] is False:
+        if verdict["in_chat"] is True:
+            checks.append(_check(name, OK, "在群内"))
+        elif verdict["in_chat"] is False:
             checks.append(_check(name, FAIL, "不在群内"))
-        elif verdict["in_chat"] is None:
-            checks.append(_check(name, WARN, "无法判定是否在群内"))
-        elif not v["is_admin"]:
-            checks.append(_check(name, WARN, "不是管理员"))
-        elif v["can_delete_messages"]:
-            checks.append(_check(name, OK, "管理员，可删他人消息"))
         else:
-            checks.append(_check(name, WARN, "管理员，但不能删他人消息"))
+            checks.append(_check(name, WARN, "无法判定是否在群内"))
     return checks
 
 

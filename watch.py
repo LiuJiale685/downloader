@@ -1143,15 +1143,13 @@ def member_query_error(exc: Exception) -> tuple[str, bool]:
 
 
 def _member_verdict(member: dict | None) -> dict:
-    """把 getChatMember 的 status 折算成「在不在群 / 是不是管理员 / 能不能删别人消息 / 能不能发言」。
+    """把 getChatMember 的 status 折算成「在不在群」。
 
     in_chat 为 True/False/None：None 表示该状态无法判定（例如 restricted 未带 is_member）。
+    只看是否在群内，不看是否管理员或具体权限。
     """
     st = (member or {}).get("status") or {}
     stype = st.get("@type") or ""
-    rights = st.get("rights") or {}
-    perms = st.get("permissions") or {}
-    is_admin = stype in ("chatMemberStatusAdministrator", "chatMemberStatusCreator")
     if stype in ("chatMemberStatusCreator", "chatMemberStatusAdministrator",
                  "chatMemberStatusMember"):
         in_chat = True
@@ -1162,52 +1160,31 @@ def _member_verdict(member: dict | None) -> dict:
         in_chat = False
     else:
         in_chat = None
-    if stype == "chatMemberStatusCreator":
-        can_delete, can_post = True, True
-    elif stype == "chatMemberStatusAdministrator":
-        can_delete = bool(rights.get("can_delete_messages"))
-        can_post = bool(rights.get("can_post_messages"))
-    elif stype == "chatMemberStatusRestricted":
-        can_delete = False
-        can_post = bool(perms.get("can_send_media_messages"))
-    elif stype == "chatMemberStatusMember":
-        can_delete = False
-        can_post = None  # 取决于群默认权限，本地无法断定
-    else:
-        can_delete, can_post = False, False
     return {
         "status": MEMBER_STATUS_LABEL.get(stype, stype or "未知"),
         "status_type": stype,
         "in_chat": in_chat,
-        "is_admin": is_admin,
-        "can_delete_messages": can_delete,
-        "can_post_messages": can_post,
-        "anonymous": bool(st.get("is_anonymous")),
     }
 
 
 def check_member_in_chat(member: dict | None) -> dict:
     """统一的「群内身份」判定，供页面「检测接入」和通知服务自检复用。
 
+    只判断该成员是否在群内，不关心其是否管理员或拥有哪些权限。
     返回 {"in_chat": True/False/None, "fatal": bool, "verdict": dict,
-          "detail": str, "admin_hint": str|None}：
-      - in_chat=True  → 必检项通过；非管理员只给 admin_hint 提示（非致命）
+          "detail": str}：
+      - in_chat=True  → 必检项通过
       - in_chat=False → fatal=True，判定「不在群内」，拦保存 / 自检判异常
       - in_chat=None  → fatal=False，无法判定（未知 status），仅提示
     """
     verdict = _member_verdict(member)
-    detail = f"身份：{verdict['status']}"
-    hint = None
-    if verdict["in_chat"] is True and not verdict["is_admin"]:
-        hint = "不是管理员（采集转发不受影响；只有管理员能删他人消息）"
-    elif verdict["in_chat"] is None:
-        hint = f"无法判定是否在群内（身份：{verdict['status']}）"
+    detail = "在群内" if verdict["in_chat"] is True else (
+        "不在群内" if verdict["in_chat"] is False else "无法判定是否在群内")
     return {
         "in_chat": verdict["in_chat"],
         "fatal": verdict["in_chat"] is False,
         "verdict": verdict,
         "detail": detail,
-        "admin_hint": hint,
     }
 
 
@@ -1303,7 +1280,7 @@ async def inspect_target(engine, chat_ref, sender_refs=()) -> dict:
     """检测「群 + 白名单成员」是否可采：返回结构化结果，页面直接渲染。
 
     checks 里 level=error 的失败项会让 ok=False（保存配置时应拦下来）；
-    level=warn 只提示不拦截（例如不是管理员、管理员缺删消息权限、群禁止转发）。
+    level=warn 只提示不拦截（例如群禁止转发、查询成员身份受限）。
     """
     out: dict = {
         "ok": False, "error": None,
@@ -1392,13 +1369,11 @@ async def inspect_target(engine, chat_ref, sender_refs=()) -> dict:
         check("读取最新消息", False,
               "群内没有可读消息（空群，或当前账号无权查看历史）", "warn")
 
-    # ③ 白名单成员：在群内是必检项，管理员身份只是提示
+    # ③ 白名单成员：只检查是否在群内，不检查管理员身份与权限
     for raw_ref in sender_refs:
         entry = {"input": str(raw_ref), "user_id": None, "name": "", "username": "",
                  "status": "", "status_type": "", "in_chat": None,
-                 "is_admin": False,
-                 "can_delete_messages": False, "can_post_messages": None,
-                 "anonymous": False, "error": None, "query_limited": False}
+                 "error": None, "query_limited": False}
         try:
             uid, user = await resolve_user(engine, raw_ref)
         except TdError as exc:
@@ -1428,36 +1403,15 @@ async def inspect_target(engine, chat_ref, sender_refs=()) -> dict:
         verdict = check_member_in_chat(member)
         v = verdict["verdict"]
         entry.update({"in_chat": v["in_chat"], "status": v["status"],
-                      "status_type": v["status_type"], "is_admin": v["is_admin"],
-                      "can_delete_messages": v["can_delete_messages"],
-                      "can_post_messages": v["can_post_messages"],
-                      "anonymous": v["anonymous"]})
+                      "status_type": v["status_type"]})
         out["senders"].append(entry)
 
         if verdict["in_chat"] is True:
-            # 在群内即通过；非管理员只提示，不影响检测通过
-            check(f"白名单 · {label}", True, verdict["detail"])
-            if verdict["admin_hint"]:
-                check(f"管理员身份 · {label}", False, verdict["admin_hint"], "warn")
+            check(f"白名单 · {label}", True, "在群内")
         elif verdict["in_chat"] is None:
-            check(f"白名单 · {label}", False, verdict["detail"] or "无法判定群内身份",
-                  "warn")
+            check(f"白名单 · {label}", False, "无法判定是否在群内", "warn")
         else:
-            check(f"白名单 · {label}", False,
-                  f"不在群内：{verdict['detail']}；该用户不在目标群内，采集不到其消息")
-
-        if entry["is_admin"]:
-            if entry["can_delete_messages"]:
-                check(f"可删他人消息 · {label}", True, "已具备删除他人消息权限")
-            else:
-                check(f"可删他人消息 · {label}", False,
-                      "管理员权限里没有「删除他人消息」，撤回前转发抢不到窗口", "warn")
-        if entry["can_post_messages"] is False:
-            check(f"可发言 · {label}", False, "当前没有发言权限，发不出资源", "warn")
-        if entry["anonymous"]:
-            check(f"匿名身份 · {label}", False,
-                  "该成员以匿名身份发言：消息 sender_id 不是本人 user_id，"
-                  "会被闸门②当「非白名单」挡下", "warn")
+            check(f"白名单 · {label}", False, "不在群内，采集不到其消息")
 
     # ④ 交叉核对：最新一条是不是白名单发的（仅供参考，不判定对错）
     allow_ids = {s["user_id"] for s in out["senders"] if s.get("user_id")}
